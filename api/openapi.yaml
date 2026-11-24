@@ -1,0 +1,246 @@
+openapi: 3.1.1
+info:
+  title: metricsd
+  version: 0.1.0
+  description: Приём числовых измерений и чтение минутных агрегатов в доверенной сети стенда.
+servers:
+  - url: http://localhost:8080
+paths:
+  /v1/batches:
+    post:
+      operationId: ingestBatch
+      summary: Применить пакет целиком
+      description: |
+        Клиент генерирует UUID один раз и сохраняет байты отправленного JSON.
+        Лимит тела — 1 048 576 байт. В течение 48 часов после фиксации повтор
+        того же ID и байтов возвращает 200. Другие байты с тем же ID дают 409.
+        При распознанном повторе проверка возраста событий пропускается.
+        Для нового пакета все отметки должны попасть в закрытый интервал
+        [now − 24 часа, now + 1 минута]. Сервер определяет now один раз на пакет.
+        Ошибка одной точки отклоняет весь пакет. При потере ответа повторите
+        исходное тело с тем же ID, даже если исход первой попытки неизвестен.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Batch'
+            example:
+              batch_id: 706c16a4-a6bc-4936-8544-d360b1df5a6a
+              samples:
+                - {name: request_duration_ms, labels: {service: checkout, route: '/orders/{id}'}, timestamp: '2026-11-24T12:00:59Z', value: 20}
+                - {name: request_duration_ms, labels: {service: checkout, route: '/orders/{id}'}, timestamp: '2026-11-24T12:00:59Z', value: 40}
+                - {name: request_duration_ms, labels: {service: checkout, route: '/orders/{id}'}, timestamp: '2026-11-24T12:01:00Z', value: 90}
+      responses:
+        '200':
+          description: Пакет зафиксирован либо распознан как уже зафиксированный.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [batch_id, result]
+                properties:
+                  batch_id: {$ref: '#/components/schemas/BatchID'}
+                  result: {type: string, enum: [applied, duplicate]}
+              examples:
+                applied:
+                  value: {batch_id: 706c16a4-a6bc-4936-8544-d360b1df5a6a, result: applied}
+                duplicate:
+                  value: {batch_id: 706c16a4-a6bc-4936-8544-d360b1df5a6a, result: duplicate}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '409':
+          description: Зафиксированный ID использован с другим телом.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: batch_conflict, message: Batch ID already exists with a different body.}
+        '413':
+          description: Тело запроса превышает 1 МиБ.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: body_too_large, message: Request exceeds 1048576 bytes.}
+        '422':
+          description: Время события нового пакета выходит за допустимый интервал.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: event_time_out_of_range, message: Event time is outside the ingestion interval.}
+        '429':
+          description: Исчерпан лимит активных запросов записи или заполнена очередь.
+          headers:
+            Retry-After:
+              description: Минимальная задержка перед повтором в секундах.
+              required: true
+              schema: {type: integer, minimum: 1}
+              example: 1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: overloaded, message: Ingestion capacity exhausted.}
+        '503': {$ref: '#/components/responses/StorageUnavailable'}
+
+  /v1/series/windows:
+    get:
+      operationId: listSeriesWindows
+      summary: Получить окна одного точного ряда
+      description: |
+        Передайте каждый параметр один раз. Фильтр состоит из имени и обеих меток ряда.
+        Параметры from и to задают полуоткрытый интервал [from, to) в UTC.
+        Начало предшествует концу, длительность не превышает 24 часов.
+        В ответ входят существующие окна в порядке возрастания start.
+        Срок хранения окна — семь суток после его окончания.
+      parameters:
+        - name: name
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/MetricName'}
+          example: request_duration_ms
+        - name: service
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/ServiceLabel'}
+          example: checkout
+        - name: route
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/RouteLabel'}
+          example: '/orders/{id}'
+        - name: from
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/Minute'}
+          example: '2026-11-24T12:00:00Z'
+        - name: to
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/Minute'}
+          example: '2026-11-24T12:02:00Z'
+      responses:
+        '200':
+          description: До 1440 непустых минутных окон.
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 1440
+                items: {$ref: '#/components/schemas/Window'}
+              examples:
+                twoMinutes:
+                  value:
+                    - {start: '2026-11-24T12:00:00Z', count: '2', sum: '60', min: 20, max: 40, avg: '30.000'}
+                    - {start: '2026-11-24T12:01:00Z', count: '1', sum: '90', min: 90, max: 90, avg: '90.000'}
+                empty:
+                  value: []
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '503': {$ref: '#/components/responses/StorageUnavailable'}
+
+components:
+  schemas:
+    BatchID:
+      type: string
+      format: uuid
+      description: UUID версии 4 в нижнем регистре.
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    MetricName:
+      type: string
+      enum: [request_duration_ms]
+    ServiceLabel:
+      type: string
+      minLength: 1
+      maxLength: 63
+      pattern: '^[a-z][a-z0-9-]*$'
+    RouteLabel:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^/([a-zA-Z0-9._~-]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})(/([a-zA-Z0-9._~-]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}))*$|^/$'
+      description: Корень / или шаблон из сегментов пути. Динамический сегмент обозначается именем в фигурных скобках.
+    Labels:
+      type: object
+      description: В первой версии допустимы ровно две метки. Их порядок в JSON произволен.
+      additionalProperties: false
+      required: [service, route]
+      properties:
+        service: {$ref: '#/components/schemas/ServiceLabel'}
+        route: {$ref: '#/components/schemas/RouteLabel'}
+    DurationMs:
+      type: integer
+      minimum: 0
+      maximum: 86400000
+      description: Длительность запроса в целых миллисекундах, вплоть до суток включительно.
+    Timestamp:
+      type: string
+      format: date-time
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](\.[0-9]{1,9})?Z$'
+      description: Календарная отметка UTC с суффиксом Z, точность до наносекунд.
+    Minute:
+      type: string
+      format: date-time
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:00Z$'
+    Sample:
+      type: object
+      additionalProperties: false
+      required: [name, labels, timestamp, value]
+      properties:
+        name: {$ref: '#/components/schemas/MetricName'}
+        labels: {$ref: '#/components/schemas/Labels'}
+        timestamp: {$ref: '#/components/schemas/Timestamp'}
+        value: {$ref: '#/components/schemas/DurationMs'}
+    Batch:
+      type: object
+      additionalProperties: false
+      required: [batch_id, samples]
+      properties:
+        batch_id: {$ref: '#/components/schemas/BatchID'}
+        samples:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items: {$ref: '#/components/schemas/Sample'}
+    Window:
+      type: object
+      additionalProperties: false
+      required: [start, count, sum, min, max, avg]
+      properties:
+        start: {$ref: '#/components/schemas/Minute'}
+        count:
+          type: string
+          pattern: '^[1-9][0-9]*$'
+          description: Точное число точек в виде десятичной строки.
+        sum:
+          type: string
+          pattern: '^(0|[1-9][0-9]*)$'
+          description: Точная сумма миллисекунд в виде десятичной строки.
+        min: {$ref: '#/components/schemas/DurationMs'}
+        max: {$ref: '#/components/schemas/DurationMs'}
+        avg:
+          type: string
+          pattern: '^(0|[1-9][0-9]*)\.[0-9]{3}$'
+          description: sum / count в миллисекундах, округление до тысячных, половина вверх.
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum: [invalid_request, batch_conflict, body_too_large, event_time_out_of_range, overloaded, storage_unavailable]
+        message:
+          type: string
+          minLength: 1
+          description: Пояснение для человека. Клиент выбирает поведение по HTTP-статусу и code.
+  responses:
+    BadRequest:
+      description: Некорректный JSON, поля пакета или параметры запроса.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: invalid_request, message: Invalid request parameters.}
+    StorageUnavailable:
+      description: Хранилище недоступно или исход записи не удалось подтвердить.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: storage_unavailable, message: Storage temporarily unavailable.}
