@@ -2,7 +2,7 @@
 
 Сервис на Go для сбора времени ответа приложений. Клиент отправляет пакет измерений, а сервис группирует значения по ряду и минуте UTC. Для каждого окна клиент получает количество, сумму, минимум, максимум и среднее. Ряд задают имя метрики и метки `service` и `route`.
 
-Реализовано ядро агрегации в [internal/domain](internal/domain). Оно группирует точки по ряду и минуте UTC, объединяет результаты нескольких пакетов и вычисляет среднее с точностью до тысячной миллисекунды. PostgreSQL появится в F03, HTTP-сервер — в F05.
+Реализовано ядро агрегации в [internal/domain](internal/domain). Оно группирует точки по ряду и минуте UTC, объединяет результаты нескольких пакетов и вычисляет среднее с точностью до тысячной миллисекунды. Для PostgreSQL готовы стенд и миграции. Запись пакетов в БД запланирована на F04, HTTP-сервер — на F05.
 
 ## Проверка основы
 
@@ -22,6 +22,57 @@ go test ./...
 validator_dir=$(mktemp -d)
 python3 -m pip install --target "$validator_dir" 'openapi-spec-validator==0.7.2'
 PYTHONPATH="$validator_dir" python3 -m openapi_spec_validator api/openapi.yaml
+```
+
+## PostgreSQL и миграции
+
+Стенд требует Docker Engine с Compose. Из корня проекта запустите PostgreSQL 17.12 и примените встроенные SQL-миграции goose. Команды ниже рассчитаны на отдельную локальную базу. Пароль задаётся до первого запуска тома.
+
+```sh
+export POSTGRES_PASSWORD=metrics_local
+export POSTGRES_PORT=5432
+docker compose up -d --wait postgres
+export DATABASE_URL="postgres://metrics:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/metrics?sslmode=disable&connect_timeout=5&pool_max_conns=8&pool_min_conns=1"
+go run ./cmd/migrate
+```
+
+Фаза F03 содержит одну миграцию. При первом запуске команда выводит `applied 1 migrations`, при повторном — `applied 0 migrations`. Настройки `pool_max_conns` и `pool_min_conns` задают границы пула pgx, `connect_timeout` — время подключения в секундах. Опубликованный порт привязан к loopback. При занятом порте выберите другой `POSTGRES_PORT` до запуска Compose.
+
+Если с хоста подключение к опубликованному порту истекает по тайм-ауту, мигратор можно запустить **внутри контейнера стенда**. Для Linux той же архитектуры, что и контейнер:
+
+```sh
+mkdir -p bin
+CGO_ENABLED=0 GOOS=linux go build -o bin/migrate ./cmd/migrate
+docker compose cp bin/migrate postgres:/tmp/metricsd-migrate
+docker compose exec -T -e "DATABASE_URL=postgres://metrics:${POSTGRES_PASSWORD}@127.0.0.1:5432/metrics?sslmode=disable&pool_max_conns=8" postgres /tmp/metricsd-migrate
+```
+
+Посмотреть таблицы и остановить стенд с сохранением именованного тома можно так:
+
+```sh
+docker compose exec -T postgres psql -U metrics -d metrics -c '\dt'
+docker compose down
+```
+
+### Схема хранения
+
+- `processed_batches` содержит UUID пакета (первичный ключ), 32 байта SHA-256 исходного тела и время обработки. Индекс по `processed_at` позволяет искать устаревшие ID.
+- `metric_windows` содержит одну строку на сочетание имени метрики, сервиса, маршрута и начала минуты. Именно в таком порядке составной первичный ключ поддерживает точный фильтр ряда и выборку по интервалу времени с `ORDER BY window_start`. Контракт ограничивает ключ фиксированным именем метрики, 63 байтами для сервиса и 128 для маршрута. Сравнение строк использует коллацию `C`.
+- Момент начала окна хранится в `timestamptz` с проверкой выравнивания по минуте UTC. Отдельный индекс по `window_start` позволяет искать истёкшие окна сразу по всем рядам. Для срока в семь суток от конца окна условие отбора имеет вид `window_start <= now() - interval '7 days' - interval '1 minute'` при часовой зоне UTC.
+- Количество и сумма хранятся в точном типе `numeric`, минимум и максимум — в `integer` в диапазоне от 0 до 86 400 000 мс. Среднее вычисляется при чтении. Исходные таблицы и ограничения определены в [SQL-миграции](migrations/00001_create_metrics.sql).
+
+### Интеграционная проверка
+
+```sh
+go test -tags=integration -count=1 -v ./migrations
+```
+
+Testcontainers поднимает отдельную пустую PostgreSQL и удаляет её после теста. Он проверяет первичное и повторное применение миграции, уникальность ключей, выборку одного ряда на полуоткрытом интервале и сохранение целых больше 64 бит. Том Compose в этом тесте не используется.
+
+На Linux с локальным Docker при недоступности опубликованных TCP-портов используйте временный Unix-сокет. При таком запуске тест сам останавливает и удаляет свой контейнер через `t.Cleanup`:
+
+```sh
+METRICSD_TEST_UNIX_SOCKET=1 TESTCONTAINERS_RYUK_DISABLED=true go test -tags=integration -count=1 -v ./migrations
 ```
 
 ## Контрольный пакет
