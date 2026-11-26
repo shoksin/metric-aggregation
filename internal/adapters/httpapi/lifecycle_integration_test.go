@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/shoksin/metric-aggregation/internal/adapters/postgres"
@@ -28,7 +29,7 @@ import (
 func TestHTTPDatabaseLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	pool, container := testpostgres.OpenContainer(t, ctx)
+	pool := testpostgres.Open(t, ctx)
 	store := postgres.NewStore(pool)
 	service := app.NewService(store, store)
 	ingestion, err := app.NewIngestionPool(service, 2, 4)
@@ -104,17 +105,47 @@ func TestHTTPDatabaseLifecycle(t *testing.T) {
 	t.Run("database outage and recovery", func(t *testing.T) {
 		const id = "706c16a4-a6bc-4936-8544-000000000011"
 		body := lifecycleBatch(t, id, "/outage", start, 20)
-		if err := container.Stop(ctx, nil); err != nil {
+		// Keep the endpoint stable while rejecting new connections and
+		// terminating existing ones. Docker can remap ports after a restart.
+		adminConfig := pool.Config().ConnConfig.Copy()
+		database := adminConfig.Database
+		adminConfig.Database = "template1"
+		admin, err := pgx.ConnectConfig(ctx, adminConfig)
+		if err != nil {
 			t.Fatal(err)
+		}
+		databaseSQL := "ALTER DATABASE " + pgx.Identifier{database}.Sanitize()
+		restored := false
+		t.Cleanup(func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			defer admin.Close(cleanup)
+			if !restored {
+				if _, err := admin.Exec(cleanup, databaseSQL+" ALLOW_CONNECTIONS true"); err != nil {
+					t.Errorf("restore database connections: %v", err)
+				}
+			}
+		})
+		if _, err := admin.Exec(ctx, databaseSQL+" ALLOW_CONNECTIONS false"); err != nil {
+			t.Fatal(err)
+		}
+		var terminated bool
+		err = admin.QueryRow(ctx, `
+			SELECT coalesce(bool_and(pg_terminate_backend(pid, 5000)), true)
+			FROM pg_stat_activity
+			WHERE datname = $1 AND backend_type = 'client backend'`, database).Scan(&terminated)
+		if err != nil || !terminated {
+			t.Fatalf("disconnect database clients: terminated=%v, err=%v", terminated, err)
 		}
 		checkHealth(t, "/livez", http.StatusOK, "ok")
 		checkHealth(t, "/readyz", http.StatusServiceUnavailable, "unavailable")
 		requireJSON(t, post(t, body, http.StatusServiceUnavailable), wantUnavailable)
 		path := lifecycleWindowsQuery("/outage", start)
 		requireJSON(t, request(t, ctx, server, http.MethodGet, path, nil, http.StatusServiceUnavailable), wantUnavailable)
-		if err := container.Start(ctx); err != nil {
+		if _, err := admin.Exec(ctx, databaseSQL+" ALLOW_CONNECTIONS true"); err != nil {
 			t.Fatal(err)
 		}
+		restored = true
 		awaitReadiness(t, ctx, server)
 		checkAbsent(t, id)
 		requireJSON(t, post(t, body, http.StatusOK), batchResponse{ID: id, Result: app.BatchApplied})

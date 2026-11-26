@@ -20,13 +20,6 @@ import (
 // Open starts a database without applying migrations and registers cleanup.
 func Open(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	pool, _ := OpenContainer(t, ctx)
-	return pool
-}
-
-// OpenContainer also gives the test control over database availability.
-func OpenContainer(t *testing.T, ctx context.Context) (*pgxpool.Pool, *tcpostgres.PostgresContainer) {
-	t.Helper()
 	options := []testcontainers.ContainerCustomizer{tcpostgres.BasicWaitStrategies()}
 	params := []string{"sslmode=disable", "pool_max_conns=4", "connect_timeout=5"}
 	if os.Getenv("METRICSD_TEST_UNIX_SOCKET") == "1" {
@@ -52,5 +45,5 @@ func OpenContainer(t *testing.T, ctx context.Context) (*pgxpool.Pool, *tcpostgre
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	return pool, ctr
+	return pool
 }
