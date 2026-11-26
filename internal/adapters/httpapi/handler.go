@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/shoksin/metric-aggregation/internal/app"
 	"github.com/shoksin/metric-aggregation/internal/domain"
@@ -27,8 +28,10 @@ type WindowLister interface {
 }
 
 type Config struct {
-	MaxRequests int
-	CheckReady  func(context.Context) error
+	MaxRequests    int
+	CheckReady     func(context.Context) error
+	ObserveRequest func(route string, status int, duration time.Duration)
+	MetricsHandler http.Handler
 }
 
 type handler struct {
@@ -45,11 +48,37 @@ func New(ingest app.Ingester, windows WindowLister, logger *slog.Logger, cfg Con
 		writes: make(chan struct{}, cfg.MaxRequests), checkReady: cfg.CheckReady,
 	}
 	router := chi.NewRouter()
-	router.Get("/livez", h.live)
-	router.Get("/readyz", h.ready)
-	router.Post("/v1/batches", h.postBatch)
-	router.Get("/v1/series/windows", h.getWindows)
+	for _, route := range []struct {
+		method, pattern string
+		handler         http.HandlerFunc
+	}{
+		{http.MethodGet, "/livez", h.live},
+		{http.MethodGet, "/readyz", h.ready},
+		{http.MethodPost, "/v1/batches", h.postBatch},
+		{http.MethodGet, "/v1/series/windows", h.getWindows},
+	} {
+		router.MethodFunc(route.method, route.pattern, observeHTTP(route.pattern, route.handler, cfg.ObserveRequest))
+	}
+	if cfg.MetricsHandler != nil {
+		router.Method(http.MethodGet, "/metrics", cfg.MetricsHandler)
+	}
 	return router
+}
+
+func observeHTTP(route string, next http.HandlerFunc, observe func(string, int, time.Duration)) http.HandlerFunc {
+	if observe == nil {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		recorder := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next(recorder, r)
+		status := recorder.Status()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		observe(route, status, time.Since(started))
+	}
 }
 
 func (h *handler) postBatch(w http.ResponseWriter, r *http.Request) {
@@ -93,7 +122,7 @@ func (h *handler) postBatch(w http.ResponseWriter, r *http.Request) {
 
 	result, err := h.ingest.Ingest(ctx, id, body, samples, now)
 	if err != nil {
-		h.appError(w, r, err)
+		h.appError(w, r, err, slog.String("batch_id", id))
 		return
 	}
 	if result == app.BatchConflict {
@@ -164,7 +193,7 @@ func (h *handler) overloaded(w http.ResponseWriter) {
 	h.writeError(w, http.StatusTooManyRequests, "overloaded", "Ingestion capacity exhausted.")
 }
 
-func (h *handler) appError(w http.ResponseWriter, r *http.Request, err error) {
+func (h *handler) appError(w http.ResponseWriter, r *http.Request, err error, attrs ...slog.Attr) {
 	switch {
 	case errors.Is(err, app.ErrOverloaded):
 		h.overloaded(w)
@@ -174,7 +203,8 @@ func (h *handler) appError(w http.ResponseWriter, r *http.Request, err error) {
 		h.writeError(w, http.StatusUnprocessableEntity, "event_time_out_of_range", "Event time is outside the ingestion interval.")
 	default:
 		if r.Context().Err() == nil {
-			h.log.Error("metrics request failed", "method", r.Method, "path", r.URL.Path, "error", err)
+			attrs = append(attrs, slog.String("method", r.Method), slog.String("path", r.URL.Path), slog.Any("error", err))
+			h.log.LogAttrs(r.Context(), slog.LevelError, "metrics request failed", attrs...)
 		}
 		h.writeError(w, http.StatusServiceUnavailable, "storage_unavailable", "Storage temporarily unavailable.")
 	}

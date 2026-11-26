@@ -16,5 +16,68 @@ services:
       timeout: 3s
       retries: 30
 
+  metricsd:
+    profiles: [observability]
+    build: .
+    command: ["/bin/sh", "-ec", "migrate && exec metricsd"]
+    environment:
+      DATABASE_URL: "host=postgres dbname=metrics user=metrics sslmode=disable connect_timeout=5 pool_max_conns=8"
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the local database}
+      HTTP_ADDR: "0.0.0.0:8080"
+      INGEST_WORKERS: ${INGEST_WORKERS:-4}
+      INGEST_QUEUE_SIZE: ${INGEST_QUEUE_SIZE:-32}
+      INGEST_MAX_REQUESTS: ${INGEST_MAX_REQUESTS:-64}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:${METRICSD_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v3.13.5
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      metricsd:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  grafana:
+    profiles: [observability]
+    image: grafana/grafana:13.3.2
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/etc/grafana/dashboards:ro
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
 volumes:
   pgdata:
+  prometheus-data:

@@ -22,6 +22,7 @@ import (
 	"github.com/shoksin/metric-aggregation/internal/adapters/postgres"
 	"github.com/shoksin/metric-aggregation/internal/app"
 	"github.com/shoksin/metric-aggregation/internal/domain"
+	"github.com/shoksin/metric-aggregation/internal/observability"
 	"github.com/shoksin/metric-aggregation/internal/testpostgres"
 	"github.com/shoksin/metric-aggregation/migrations"
 )
@@ -75,6 +76,7 @@ func TestHTTPPostgresRoundTrip(t *testing.T) {
 	for _, result := range []app.BatchResult{app.BatchApplied, app.BatchDuplicate} {
 		requireJSON(t, post(original, http.StatusOK), batchResponse{ID: id, Result: result})
 	}
+	checkIngestionMetrics(t, ctx, server, id)
 	for _, tt := range []struct {
 		body   []byte
 		status int
@@ -156,13 +158,46 @@ func requireJSON(t *testing.T, raw []byte, want any) {
 	}
 }
 
-func newQueuedTestServer(t *testing.T, service *app.Service, logger *slog.Logger, workers, queueSize, maxRequests int) *httptest.Server {
+func checkIngestionMetrics(t *testing.T, ctx context.Context, server *httptest.Server, batchID string) {
 	t.Helper()
-	ingestion, err := app.NewIngestionPool(service, workers, queueSize)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/metrics", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(New(ingestion, service, logger, Config{MaxRequests: maxRequests}))
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("scrape returned status %d, error %v", resp.StatusCode, err)
+	}
+	for _, want := range []string{
+		`metricsd_http_requests_total{code="200",route="/v1/batches"} 2`,
+		`metricsd_ingestion_batches_total{result="applied"} 1`,
+		`metricsd_ingestion_batches_total{result="duplicate"} 1`,
+		`metricsd_ingestion_committed_samples_total 3`,
+	} {
+		if !strings.Contains("\n"+string(body), "\n"+want+"\n") {
+			t.Errorf("missing metric %s", want)
+		}
+	}
+	if strings.Contains(string(body), batchID) || strings.Contains(string(body), "/orders/{id}") {
+		t.Fatal("metrics expose per-batch or per-series data as labels")
+	}
+}
+
+func newQueuedTestServer(t *testing.T, service *app.Service, logger *slog.Logger, workers, queueSize, maxRequests int) *httptest.Server {
+	t.Helper()
+	telemetry := observability.New()
+	ingestion, err := app.NewIngestionPool(telemetry.InstrumentIngester(service, logger), workers, queueSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(New(ingestion, service, logger, Config{
+		MaxRequests: maxRequests, ObserveRequest: telemetry.ObserveHTTP, MetricsHandler: telemetry.Handler(),
+	}))
 	t.Cleanup(func() {
 		server.Close()
 		ingestion.Close()

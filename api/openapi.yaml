@@ -6,6 +6,17 @@ info:
 servers:
   - url: http://localhost:8080
 paths:
+  /metrics:
+    get:
+      operationId: scrapeMetrics
+      summary: Получить технические метрики в формате Prometheus
+      responses:
+        '200':
+          description: Счётчики, гистограммы и текущие значения показателей процесса и приложения.
+          content:
+            text/plain:
+              schema: {type: string}
+
   /livez:
     get:
       operationId: checkLiveness

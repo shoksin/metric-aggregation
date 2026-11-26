@@ -14,10 +14,18 @@ import (
 	"github.com/shoksin/metric-aggregation/internal/adapters/httpapi"
 	"github.com/shoksin/metric-aggregation/internal/adapters/postgres"
 	"github.com/shoksin/metric-aggregation/internal/app"
+	"github.com/shoksin/metric-aggregation/internal/observability"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	var level slog.Level
+	if value := os.Getenv("LOG_LEVEL"); value != "" {
+		if err := level.UnmarshalText([]byte(value)); err != nil {
+			slog.Error("invalid LOG_LEVEL", "error", err)
+			os.Exit(1)
+		}
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, logger); err != nil {
@@ -51,17 +59,22 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	defer listener.Close()
 	store := postgres.NewStore(pool)
 	service := app.NewService(store, store)
-	ingestion, err := app.NewIngestionPool(service, cfg.workers, cfg.queueSize)
+	telemetry := observability.New()
+	ingestion, err := app.NewIngestionPool(telemetry.InstrumentIngester(service, logger), cfg.workers, cfg.queueSize)
 	if err != nil {
 		return err
 	}
+
+	telemetry.RegisterRuntime(ingestion.QueueDepth, cfg.queueSize, pool)
 
 	requests, cancelRequests := context.WithCancel(context.Background())
 	defer cancelRequests()
 	server := &http.Server{
 		Handler: httpapi.New(ingestion, service, logger, httpapi.Config{
-			MaxRequests: cfg.maxRequests,
-			CheckReady:  readiness(ctx, store.CheckReady),
+			MaxRequests:    cfg.maxRequests,
+			CheckReady:     readiness(ctx, store.CheckReady),
+			ObserveRequest: telemetry.ObserveHTTP,
+			MetricsHandler: telemetry.Handler(),
 		}),
 		BaseContext:       func(net.Listener) context.Context { return requests },
 		ReadHeaderTimeout: 5 * time.Second,
