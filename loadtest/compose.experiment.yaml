@@ -1,0 +1,13 @@
+services:
+  metricsd:
+    cpus: 2
+    cpuset: ${EXPERIMENT_APP_CPUS:-0-1}
+    mem_limit: 4g
+  postgres:
+    cpus: 2
+    cpuset: ${EXPERIMENT_DB_CPUS:-2-3}
+    mem_limit: 4g
+  prometheus:
+    cpus: 1
+    cpuset: ${EXPERIMENT_PROM_CPUS:-6}
+    mem_limit: 1g

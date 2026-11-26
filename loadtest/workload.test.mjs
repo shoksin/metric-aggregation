@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { measurementWindow, summarizeMeasurement } from './measurement.mjs';
 import { classifyResponse, makeBatch } from './workload.mjs';
 import { recoverBatch, referenceWindows, verifyWindows } from './verify.mjs';
 
@@ -62,4 +63,24 @@ test('verification checks confirmed windows and also detects extra rows in empty
 
   const extraRows = await verifyWindows(config, [], fakeServer);
   assert.equal(extraRows.mismatchCount, 2);
+});
+
+test('measurement excludes warmup and starts at the inclusive boundary', () => {
+  const window = measurementWindow(1000, 1, 2);
+  const example = (startedAtMs, durationMs, result = 'applied', status = 200) =>
+    ({ startedAtMs, durationMs, result, status });
+  const measured = summarizeMeasurement({ rate: 2, durationSeconds: 2, batchSize: 10 }, [
+    example(1999, 150),
+    example(2000, 20),
+    example(3000, 40),
+    example(3999, 1, 'rejected', 429),
+    example(4000, 200),
+  ], 1, window);
+  assert.equal(measured.attemptedBatches, 3);
+  assert.equal(measured.confirmedSamples, 20);
+  assert.equal(measured.offeredSamplesPerSecond, 20);
+  assert.equal(measured.confirmedSamplesPerSecond, 10);
+  assert.equal(measured.rejectedSamplesPerSecond, 5);
+  assert.deepEqual(measured.byHTTPStatus, { 200: 2, 429: 1 });
+  assert.deepEqual(measured.latencyMs, { p50: 30, p95: 39, p99: 39.8 });
 });

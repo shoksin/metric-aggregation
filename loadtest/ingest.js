@@ -12,7 +12,7 @@ export const options = {
       executor: 'constant-arrival-rate',
       rate: config.rate,
       timeUnit: '1s',
-      duration: `${config.durationSeconds}s`,
+      duration: `${config.warmupSeconds + config.durationSeconds}s`,
       preAllocatedVUs: config.preAllocatedVUs,
       maxVUs: config.maxVUs,
       gracefulStop: '20s',
@@ -22,12 +22,17 @@ export const options = {
 };
 
 export default function () {
+  const startedAtMs = Date.now();
+  const scenarioStartMs = exec.scenario.startTime;
   const iteration = exec.scenario.iterationInTest;
   const batch = makeBatch(config, iteration);
   const body = JSON.stringify(batch);
   const response = http.post(`${config.baseURL}/v1/batches`, body, {
     headers: { 'Content-Type': 'application/json' },
-    tags: { name: '/v1/batches' },
+    tags: {
+      name: '/v1/batches',
+      phase: startedAtMs < scenarioStartMs + config.warmupSeconds * 1000 ? 'warmup' : 'measurement',
+    },
     timeout: '17s',
     redirects: 0,
   });
@@ -41,6 +46,9 @@ export default function () {
   }
   console.log('attempt ' + JSON.stringify({
     iteration,
+    startedAtMs,
+    scenarioStartMs,
+    durationMs: response.timings.duration,
     batchId: batch.batch_id,
     sha256: sha256(body, 'hex'),
     status: response.status,

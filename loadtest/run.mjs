@@ -6,8 +6,10 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
+import { insideWindow, measurementWindow, summarizeMeasurement } from './measurement.mjs';
 import { makeBatch } from './workload.mjs';
 import { recoverBatch, verifyWindows } from './verify.mjs';
 
@@ -37,13 +39,14 @@ function endpoint(name, fallback) {
 function configuration() {
   const runId = randomUUID();
   const config = {
-    formatVersion: 1,
+    formatVersion: 2,
     runId,
     service: `load-${runId}`,
     baseURL: endpoint('BASE_URL', 'http://127.0.0.1:8080'),
     prometheusURL: endpoint('PROMETHEUS_URL'),
     rate: integer('LOAD_RATE', 5, 1, 100_000),
     durationSeconds: integer('LOAD_DURATION_SECONDS', 6, 1, 86_280),
+    warmupSeconds: integer('LOAD_WARMUP_SECONDS', 0, 0, 3600),
     batchSize: integer('LOAD_BATCH_SIZE', 10, 1, 1000),
     seriesCount: integer('LOAD_SERIES_COUNT', 8, 1, 1_000_000),
     seed: integer('LOAD_SEED', 20261126, 0, 0xffffffff),
@@ -60,7 +63,8 @@ function configuration() {
       config.maxVUs < config.preAllocatedVUs ||
       !['uniform', 'hot'].includes(config.distribution) ||
       (config.distribution === 'hot' && config.seriesCount < 2) ||
-      config.rate * config.durationSeconds * config.batchSize > 2 ** 32) {
+      config.warmupSeconds + config.durationSeconds > 86_280 ||
+      config.rate * (config.warmupSeconds + config.durationSeconds) * config.batchSize > 2 ** 32) {
     throw new Error('Invalid workload: check the endpoint, event start, VUs, distribution and total points');
   }
   return config;
@@ -105,7 +109,9 @@ async function readAttempts(path) {
   attempts.sort((a, b) => a.iteration - b.iteration);
   const seen = new Set();
   for (const attempt of attempts) {
-    if (!Number.isSafeInteger(attempt.iteration) || attempt.iteration < 0 || seen.has(attempt.iteration)) {
+    if (!Number.isSafeInteger(attempt.iteration) || attempt.iteration < 0 || seen.has(attempt.iteration) ||
+        !Number.isSafeInteger(attempt.startedAtMs) || !Number.isSafeInteger(attempt.scenarioStartMs) ||
+        !Number.isFinite(attempt.durationMs)) {
       throw new Error(`Invalid or repeated iteration in the k6 ledger: ${attempt.iteration}`);
     }
     seen.add(attempt.iteration);
@@ -118,6 +124,21 @@ async function writeJSONL(path, records) {
     for (const record of records) yield JSON.stringify(record) + '\n';
   })());
   await pipeline(lines, createWriteStream(path));
+}
+
+async function droppedDuringMeasurement(path, window) {
+  const lines = createInterface({
+    input: createReadStream(path).pipe(createGunzip()), crlfDelay: Infinity,
+  });
+  let dropped = 0;
+  for await (const line of lines) {
+    if (!line.includes('"metric":"dropped_iterations"')) continue;
+    const point = JSON.parse(line);
+    if (point.type === 'Point' && insideWindow(Date.parse(point.data.time), window)) {
+      dropped += point.data.value;
+    }
+  }
+  return dropped;
 }
 
 async function collectPrometheus(baseURL, from, to) {
@@ -183,19 +204,19 @@ async function main() {
 
     const confirmed = [];
     const uncertain = [];
-    report.measured = {
-      plannedBatches: config.rate * config.durationSeconds,
-      attemptedBatches: attempts.length,
-      droppedIterations: summary.metrics.dropped_iterations?.count ?? 0,
-      byHTTPStatus: {},
-      confirmedBatches: 0,
-      rejectedBatches: 0,
-      uncertainBatches: 0,
-      confirmedSamples: 0,
+    const startedAt = attempts[0].scenarioStartMs;
+    if (attempts.some((attempt) => attempt.scenarioStartMs !== startedAt)) {
+      throw new Error('k6 ledger contains different scenario starts');
+    }
+    const window = measurementWindow(startedAt, config.warmupSeconds, config.durationSeconds);
+    const droppedTotal = summary.metrics.dropped_iterations?.count ?? 0;
+    const dropped = droppedTotal ? await droppedDuringMeasurement(join(directory, 'k6.json.gz'), window) : 0;
+    report.measured = summarizeMeasurement(config, attempts, dropped, window);
+    if (report.measured.attemptedBatches === 0) throw new Error('No requests started during the measurement window');
+    report.scenario = {
+      attemptedBatches: attempts.length, droppedIterations: droppedTotal,
     };
-    const measured = report.measured;
     for (const attempt of attempts) {
-      measured.byHTTPStatus[attempt.status] = (measured.byHTTPStatus[attempt.status] ?? 0) + 1;
       const batch = makeBatch(config, attempt.iteration);
       const body = JSON.stringify(batch);
       if (batch.batch_id !== attempt.batchId || createHash('sha256').update(body).digest('hex') !== attempt.sha256) {
@@ -203,14 +224,9 @@ async function main() {
       }
       if (attempt.result === 'conflict') throw new Error(`Batch ID conflict: ${attempt.batchId}`);
       if (attempt.result === 'applied' || attempt.result === 'duplicate') confirmed.push(attempt.iteration);
-      else if (attempt.result === 'rejected') measured.rejectedBatches++;
       else if (attempt.result === 'unknown') uncertain.push(attempt);
-      else throw new Error(`Unexpected k6 result: ${attempt.result}`);
+      else if (attempt.result !== 'rejected') throw new Error(`Unexpected k6 result: ${attempt.result}`);
     }
-    measured.confirmedBatches = confirmed.length;
-    measured.uncertainBatches = uncertain.length;
-    measured.confirmedSamples = confirmed.length * config.batchSize;
-
     const reconciled = [];
     const deadline = Date.now() + 120_000;
     for (const attempt of uncertain) {
@@ -223,9 +239,9 @@ async function main() {
     }
     await writeJSONL(join(directory, 'reconciliation.jsonl'), reconciled);
     report.reconciled = {
-      confirmedBatches: confirmed.length - measured.confirmedBatches,
-      unresolvedBatches: uncertain.length - (confirmed.length - measured.confirmedBatches),
+      confirmedBatches: reconciled.filter(({ result }) => result === 'applied' || result === 'duplicate').length,
     };
+    report.reconciled.unresolvedBatches = uncertain.length - report.reconciled.confirmedBatches;
     if (report.reconciled.unresolvedBatches !== 0) throw new Error('Unresolved batch outcomes; verification would be incomplete');
 
     const verification = await verifyWindows(config, confirmed, async (url) => (await request(url)).json());
