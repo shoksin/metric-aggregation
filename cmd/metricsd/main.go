@@ -59,16 +59,42 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	requests, cancelRequests := context.WithCancel(context.Background())
 	defer cancelRequests()
 	server := &http.Server{
-		Handler:           httpapi.New(ingestion, service, logger, cfg.maxRequests),
+		Handler: httpapi.New(ingestion, service, logger, httpapi.Config{
+			MaxRequests: cfg.maxRequests,
+			CheckReady:  readiness(ctx, store.CheckReady),
+		}),
 		BaseContext:       func(net.Listener) context.Context { return requests },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      20 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	maintenance, stopMaintenance := context.WithCancel(ctx)
+	maintenanceDone := make(chan struct{})
+	go func() {
+		defer close(maintenanceDone)
+		runRetention(maintenance, app.NewRetention(store), logger)
+	}()
+	defer func() {
+		stopMaintenance()
+		<-maintenanceDone
+	}()
+
 	logger.Info("metricsd listening", "address", listener.Addr().String(),
 		"ingest_workers", cfg.workers, "ingest_queue_size", cfg.queueSize, "ingest_max_requests", cfg.maxRequests)
 	return serve(ctx, server, listener, ingestion, cancelRequests)
+}
+
+func readiness(lifetime context.Context, check func(context.Context) error) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := lifetime.Err(); err != nil {
+			return err
+		}
+		if err := check(ctx); err != nil {
+			return err
+		}
+		return lifetime.Err()
+	}
 }
 
 func serve(ctx context.Context, server *http.Server, listener net.Listener, ingestion *app.IngestionPool, cancelRequests context.CancelFunc) error {

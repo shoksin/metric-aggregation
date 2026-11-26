@@ -90,7 +90,7 @@ func TestIngestionAdmission(t *testing.T) {
 			return "", ctx.Err()
 		}
 	}}
-	router := New(service, service, slog.New(slog.DiscardHandler), 1)
+	router := New(service, service, slog.New(slog.DiscardHandler), Config{MaxRequests: 1})
 	first := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() {
@@ -133,7 +133,7 @@ func TestBodyLimitAndStorageError(t *testing.T) {
 	service := testService{ingest: func(context.Context) (app.BatchResult, error) {
 		return "", errors.New("database connection lost")
 	}}
-	router := New(service, service, slog.New(slog.DiscardHandler), 1)
+	router := New(service, service, slog.New(slog.DiscardHandler), Config{MaxRequests: 1})
 	body := validBatch + strings.Repeat(" ", maxBatchBytes-len(validBatch))
 	for _, size := range []int{maxBatchBytes, maxBatchBytes + 1} {
 		for _, unknownLength := range []bool{false, true} {
@@ -177,7 +177,7 @@ func TestQueueOverload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ingestion.Close()
-	router := New(ingestion, service, slog.New(slog.DiscardHandler), 4)
+	router := New(ingestion, service, slog.New(slog.DiscardHandler), Config{MaxRequests: 4})
 	send := func() *httptest.ResponseRecorder {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, postRequest(ctx, strings.NewReader(validBatch)))

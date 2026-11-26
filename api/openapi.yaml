@@ -6,6 +6,27 @@ info:
 servers:
   - url: http://localhost:8080
 paths:
+  /livez:
+    get:
+      operationId: checkLiveness
+      summary: Проверить работоспособность HTTP-процесса
+      responses:
+        '200': {$ref: '#/components/responses/HealthOK'}
+
+  /readyz:
+    get:
+      operationId: checkReadiness
+      summary: Проверить готовность принимать трафик
+      description: Проверяет доступность PostgreSQL, наличие схемы, возможность записи и состояние завершения приложения.
+      responses:
+        '200': {$ref: '#/components/responses/HealthOK'}
+        '503':
+          description: Приложение временно не готово принимать трафик.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+              example: {status: unavailable}
+
   /v1/batches:
     post:
       operationId: ingestBatch
@@ -14,7 +35,8 @@ paths:
         Клиент генерирует UUID один раз и сохраняет байты отправленного JSON.
         Лимит тела — 1 048 576 байт. В течение 48 часов после фиксации повтор
         того же ID и байтов возвращает 200. Другие байты с тем же ID дают 409.
-        При распознанном повторе проверка возраста событий пропускается.
+        Просроченные ID удаляются фоновыми порциями. При распознанном повторе
+        проверка возраста событий пропускается.
         Для нового пакета все отметки должны попасть в закрытый интервал
         [now − 24 часа, now + 1 минута]. Сервер определяет now один раз на пакет.
         Ошибка одной точки отклоняет весь пакет. При потере ответа повторите
@@ -90,7 +112,7 @@ paths:
         Параметры from и to задают полуоткрытый интервал [from, to) в UTC.
         Начало предшествует концу, длительность не превышает 24 часов.
         В ответ входят существующие окна в порядке возрастания start.
-        Срок хранения окна — семь суток после его окончания.
+        Окно подлежит фоновой очистке через 7 × 24 часа после окончания минуты.
       parameters:
         - name: name
           in: query
@@ -138,6 +160,12 @@ paths:
 
 components:
   schemas:
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, enum: [ok, unavailable]}
     BatchID:
       type: string
       format: uuid
@@ -232,6 +260,12 @@ components:
           minLength: 1
           description: Пояснение для человека. Клиент выбирает поведение по HTTP-статусу и code.
   responses:
+    HealthOK:
+      description: Проверка пройдена.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Health'}
+          example: {status: ok}
     BadRequest:
       description: Некорректный JSON, поля пакета или параметры запроса.
       content:

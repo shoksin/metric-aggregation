@@ -162,7 +162,7 @@ func newQueuedTestServer(t *testing.T, service *app.Service, logger *slog.Logger
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(New(ingestion, service, logger, maxRequests))
+	server := httptest.NewServer(New(ingestion, service, logger, Config{MaxRequests: maxRequests}))
 	t.Cleanup(func() {
 		server.Close()
 		ingestion.Close()

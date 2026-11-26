@@ -3,6 +3,7 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -27,24 +28,10 @@ func (s *Store) ApplyBatch(ctx context.Context, batch app.Batch) (app.BatchResul
 	// After a conflict with a concurrent INSERT, the next statement needs a
 	// fresh snapshot to read the winning transaction's committed hash.
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
-			INSERT INTO processed_batches (batch_id, body_hash)
-			VALUES ($1, $2)
-			ON CONFLICT (batch_id) DO NOTHING`, batch.ID, batch.BodyHash[:])
-		if err != nil {
-			return fmt.Errorf("claim batch ID: %w", err)
-		}
-		if tag.RowsAffected() == 0 {
-			var storedHash []byte
-			err := tx.QueryRow(ctx, "SELECT body_hash FROM processed_batches WHERE batch_id = $1", batch.ID).Scan(&storedHash)
-			if err != nil {
-				return fmt.Errorf("read stored batch hash: %w", err)
-			}
-			result = app.BatchConflict
-			if bytes.Equal(storedHash, batch.BodyHash[:]) {
-				result = app.BatchDuplicate
-			}
-			return nil
+		var err error
+		result, err = claimBatch(ctx, tx, batch)
+		if err != nil || result != app.BatchApplied {
+			return err
 		}
 		if !batch.EventTimeValid {
 			return app.ErrEventTimeOutOfRange
@@ -65,6 +52,37 @@ func (s *Store) ApplyBatch(ctx context.Context, batch app.Batch) (app.BatchResul
 		return "", fmt.Errorf("apply batch: %w", err)
 	}
 	return result, nil
+}
+
+func claimBatch(ctx context.Context, tx pgx.Tx, batch app.Batch) (app.BatchResult, error) {
+	for {
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO processed_batches (batch_id, body_hash)
+			VALUES ($1, $2)
+			ON CONFLICT (batch_id) DO NOTHING`, batch.ID, batch.BodyHash[:])
+		if err != nil {
+			return "", fmt.Errorf("claim batch ID: %w", err)
+		}
+		if tag.RowsAffected() != 0 {
+			return app.BatchApplied, nil
+		}
+
+		var storedHash []byte
+		err = tx.QueryRow(ctx, `
+			SELECT body_hash FROM processed_batches WHERE batch_id = $1 FOR KEY SHARE`, batch.ID).Scan(&storedHash)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Retention removed the old identity after INSERT saw a conflict.
+			// Try to claim it again so a new claim gets full age validation.
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("read stored batch hash: %w", err)
+		}
+		if bytes.Equal(storedHash, batch.BodyHash[:]) {
+			return app.BatchDuplicate, nil
+		}
+		return app.BatchConflict, nil
+	}
 }
 
 const upsertWindowsSQL = `

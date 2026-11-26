@@ -26,16 +26,27 @@ type WindowLister interface {
 	ListWindows(context.Context, domain.SeriesKey, time.Time, time.Time) ([]app.Window, error)
 }
 
-type handler struct {
-	ingest  app.Ingester
-	windows WindowLister
-	log     *slog.Logger
-	writes  chan struct{}
+type Config struct {
+	MaxRequests int
+	CheckReady  func(context.Context) error
 }
 
-func New(ingest app.Ingester, windows WindowLister, logger *slog.Logger, maxRequests int) http.Handler {
-	h := &handler{ingest: ingest, windows: windows, log: logger, writes: make(chan struct{}, maxRequests)}
+type handler struct {
+	ingest     app.Ingester
+	windows    WindowLister
+	log        *slog.Logger
+	writes     chan struct{}
+	checkReady func(context.Context) error
+}
+
+func New(ingest app.Ingester, windows WindowLister, logger *slog.Logger, cfg Config) http.Handler {
+	h := &handler{
+		ingest: ingest, windows: windows, log: logger,
+		writes: make(chan struct{}, cfg.MaxRequests), checkReady: cfg.CheckReady,
+	}
 	router := chi.NewRouter()
+	router.Get("/livez", h.live)
+	router.Get("/readyz", h.ready)
 	router.Post("/v1/batches", h.postBatch)
 	router.Get("/v1/series/windows", h.getWindows)
 	return router
