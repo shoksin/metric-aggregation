@@ -22,19 +22,19 @@ const (
 	requestTimeout = 15 * time.Second
 )
 
-type Service interface {
-	Ingest(context.Context, string, []byte, []domain.Sample, time.Time) (app.BatchResult, error)
+type WindowLister interface {
 	ListWindows(context.Context, domain.SeriesKey, time.Time, time.Time) ([]app.Window, error)
 }
 
 type handler struct {
-	service Service
+	ingest  app.Ingester
+	windows WindowLister
 	log     *slog.Logger
 	writes  chan struct{}
 }
 
-func New(service Service, logger *slog.Logger) http.Handler {
-	h := &handler{service: service, log: logger, writes: make(chan struct{}, 1)}
+func New(ingest app.Ingester, windows WindowLister, logger *slog.Logger, maxRequests int) http.Handler {
+	h := &handler{ingest: ingest, windows: windows, log: logger, writes: make(chan struct{}, maxRequests)}
 	router := chi.NewRouter()
 	router.Post("/v1/batches", h.postBatch)
 	router.Get("/v1/series/windows", h.getWindows)
@@ -46,8 +46,7 @@ func (h *handler) postBatch(w http.ResponseWriter, r *http.Request) {
 	case h.writes <- struct{}{}:
 		defer func() { <-h.writes }()
 	default:
-		w.Header().Set("Retry-After", "1")
-		h.writeError(w, http.StatusTooManyRequests, "overloaded", "Ingestion capacity exhausted.")
+		h.overloaded(w)
 		return
 	}
 
@@ -81,7 +80,7 @@ func (h *handler) postBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.service.Ingest(ctx, id, body, samples, now)
+	result, err := h.ingest.Ingest(ctx, id, body, samples, now)
 	if err != nil {
 		h.appError(w, r, err)
 		return
@@ -101,7 +100,7 @@ func (h *handler) getWindows(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 	defer cancel()
-	windows, err := h.service.ListWindows(ctx, query.series, query.from, query.to)
+	windows, err := h.windows.ListWindows(ctx, query.series, query.from, query.to)
 	if err != nil {
 		h.appError(w, r, err)
 		return
@@ -149,8 +148,15 @@ func (h *handler) bodyTooLarge(w http.ResponseWriter) {
 	h.writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "Request exceeds 1048576 bytes.")
 }
 
+func (h *handler) overloaded(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	h.writeError(w, http.StatusTooManyRequests, "overloaded", "Ingestion capacity exhausted.")
+}
+
 func (h *handler) appError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, app.ErrOverloaded):
+		h.overloaded(w)
 	case errors.Is(err, app.ErrInvalidRequest):
 		h.invalidRequest(w)
 	case errors.Is(err, app.ErrEventTimeOutOfRange):

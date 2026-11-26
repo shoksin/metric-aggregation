@@ -27,6 +27,10 @@ func main() {
 }
 
 func run(ctx context.Context, logger *slog.Logger) error {
+	cfg, err := readIngestionConfig(os.Getenv)
+	if err != nil {
+		return err
+	}
 	startup, cancel := context.WithTimeout(ctx, 10*time.Second)
 	pool, err := postgres.OpenPool(startup, os.Getenv("DATABASE_URL"))
 	cancel()
@@ -39,40 +43,62 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
-	store := postgres.NewStore(pool)
-	server := &http.Server{
-		Handler:           httpapi.New(app.NewService(store, store), logger),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      20 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
 	var listenerConfig net.ListenConfig
 	listener, err := listenerConfig.Listen(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}
-	logger.Info("metricsd listening", "address", listener.Addr().String())
-	return serve(ctx, server, listener)
+	defer listener.Close()
+	store := postgres.NewStore(pool)
+	service := app.NewService(store, store)
+	ingestion, err := app.NewIngestionPool(service, cfg.workers, cfg.queueSize)
+	if err != nil {
+		return err
+	}
+
+	requests, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	server := &http.Server{
+		Handler:           httpapi.New(ingestion, service, logger, cfg.maxRequests),
+		BaseContext:       func(net.Listener) context.Context { return requests },
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      20 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	logger.Info("metricsd listening", "address", listener.Addr().String(),
+		"ingest_workers", cfg.workers, "ingest_queue_size", cfg.queueSize, "ingest_max_requests", cfg.maxRequests)
+	return serve(ctx, server, listener, ingestion, cancelRequests)
 }
 
-func serve(ctx context.Context, server *http.Server, listener net.Listener) error {
+func serve(ctx context.Context, server *http.Server, listener net.Listener, ingestion *app.IngestionPool, cancelRequests context.CancelFunc) error {
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 
+	var serveErr error
+	var stopped bool
 	select {
-	case err := <-done:
-		return err
+	case serveErr = <-done:
+		stopped = true
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdown); err != nil {
-			_ = server.Close()
-			return err
-		}
-		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
 	}
+
+	// Stop HTTP intake first. Existing handlers may still finish submitting.
+	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	shutdownErr := server.Shutdown(shutdown)
+	if shutdownErr != nil {
+		cancelRequests()
+		_ = server.Close()
+	}
+	ingestion.Close()
+	workersErr := ingestion.Wait(shutdown)
+
+	if !stopped {
+		serveErr = <-done
+	}
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		serveErr = nil
+	}
+	return errors.Join(serveErr, shutdownErr, workersErr)
 }

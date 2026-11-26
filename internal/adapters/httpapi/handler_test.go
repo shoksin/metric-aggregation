@@ -81,7 +81,7 @@ func TestIngestionAdmission(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	started, release := make(chan struct{}, 1), make(chan struct{})
-	router := New(testService{ingest: func(ctx context.Context) (app.BatchResult, error) {
+	service := testService{ingest: func(ctx context.Context) (app.BatchResult, error) {
 		started <- struct{}{}
 		select {
 		case <-release:
@@ -89,7 +89,8 @@ func TestIngestionAdmission(t *testing.T) {
 		case <-ctx.Done():
 			return "", ctx.Err()
 		}
-	}}, slog.New(slog.DiscardHandler))
+	}}
+	router := New(service, service, slog.New(slog.DiscardHandler), 1)
 	first := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() {
@@ -129,9 +130,10 @@ func (b *unreadBody) Read([]byte) (int, error) {
 }
 
 func TestBodyLimitAndStorageError(t *testing.T) {
-	router := New(testService{ingest: func(context.Context) (app.BatchResult, error) {
+	service := testService{ingest: func(context.Context) (app.BatchResult, error) {
 		return "", errors.New("database connection lost")
-	}}, slog.New(slog.DiscardHandler))
+	}}
+	router := New(service, service, slog.New(slog.DiscardHandler), 1)
 	body := validBatch + strings.Repeat(" ", maxBatchBytes-len(validBatch))
 	for _, size := range []int{maxBatchBytes, maxBatchBytes + 1} {
 		for _, unknownLength := range []bool{false, true} {
@@ -150,5 +152,76 @@ func TestBodyLimitAndStorageError(t *testing.T) {
 				assertResponse(t, w, http.StatusServiceUnavailable, "storage_unavailable")
 			})
 		}
+	}
+}
+
+func TestQueueOverload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{}, 1)
+	finish := make(chan struct{})
+	service := testService{ingest: func(ctx context.Context) (app.BatchResult, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-finish:
+			return app.BatchApplied, nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}}
+	ingestion, err := app.NewIngestionPool(service, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ingestion.Close()
+	router := New(ingestion, service, slog.New(slog.DiscardHandler), 4)
+	send := func() *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, postRequest(ctx, strings.NewReader(validBatch)))
+		return recorder
+	}
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	go func() { responses <- send() }()
+	select {
+	case <-ctx.Done():
+		t.Fatal("the worker did not receive the first batch")
+	case <-started:
+	}
+
+	go func() { responses <- send() }()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for ingestion.QueueDepth() != 1 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("the second batch did not reach the queue")
+		case <-tick.C:
+		}
+	}
+	overload := send()
+	assertResponse(t, overload, http.StatusTooManyRequests, "overloaded")
+	if overload.Header().Get("Retry-After") != "1" {
+		t.Fatal("queue rejection has no retry delay")
+	}
+	close(finish)
+	for range 2 {
+		select {
+		case response := <-responses:
+			if response.Code != http.StatusOK {
+				t.Fatalf("accepted request failed: %s", response.Body.String())
+			}
+		case <-ctx.Done():
+			t.Fatal("queue did not drain")
+		}
+	}
+	if next := send(); next.Code != http.StatusOK {
+		t.Fatalf("queue did not recover: %s", next.Body.String())
+	}
+	ingestion.Close()
+	if err := ingestion.Wait(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

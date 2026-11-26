@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,7 +37,8 @@ func TestHTTPPostgresRoundTrip(t *testing.T) {
 	}
 	logger := slog.New(slog.DiscardHandler)
 	store := postgres.NewStore(pool)
-	server := httptest.NewServer(New(app.NewService(store, store), logger))
+	service := app.NewService(store, store)
+	server := newQueuedTestServer(t, service, logger, 1, 1, 4)
 	defer server.Close()
 
 	start := time.Now().UTC().Truncate(time.Minute).Add(-2 * time.Minute)
@@ -112,7 +115,8 @@ func TestHTTPPostgresRoundTrip(t *testing.T) {
 
 	server.Close()
 	store = postgres.NewStore(pool)
-	restarted := httptest.NewServer(New(app.NewService(store, store), logger))
+	service = app.NewService(store, store)
+	restarted := newQueuedTestServer(t, service, logger, 1, 1, 4)
 	defer restarted.Close()
 	requireJSON(t, request(t, ctx, restarted, http.MethodGet, path("/orders/{id}"), nil, http.StatusOK), want)
 }
@@ -149,5 +153,113 @@ func requireJSON(t *testing.T, raw []byte, want any) {
 	}
 	if strings.TrimSpace(string(raw)) != string(expected) {
 		t.Fatalf("got %s, want %s", raw, expected)
+	}
+}
+
+func newQueuedTestServer(t *testing.T, service *app.Service, logger *slog.Logger, workers, queueSize, maxRequests int) *httptest.Server {
+	t.Helper()
+	ingestion, err := app.NewIngestionPool(service, workers, queueSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(New(ingestion, service, logger, maxRequests))
+	t.Cleanup(func() {
+		server.Close()
+		ingestion.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := ingestion.Wait(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	return server
+}
+
+func TestConcurrentHTTPPostgresRoundTrip(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	pool := testpostgres.Open(t, ctx)
+	db := stdlib.OpenDBFromPool(pool)
+	defer db.Close()
+	if _, err := migrations.Up(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.NewStore(pool)
+	service := app.NewService(store, store)
+	logger := slog.New(slog.DiscardHandler)
+	start := time.Now().UTC().Truncate(time.Minute).Add(-2 * time.Minute)
+
+	for _, workers := range []int{1, 4} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			server := newQueuedTestServer(t, service, logger, workers, 64, 64)
+			route := fmt.Sprintf("/workers-%d", workers)
+			event := start.Add(15 * time.Second).Format(time.RFC3339)
+			const unique = 40
+			const repeats = 16
+			type submitResult struct {
+				status int
+				data   batchResponse
+				err    error
+			}
+			startSubmissions := make(chan struct{})
+			results := make(chan submitResult, unique+repeats)
+			var senders sync.WaitGroup
+			for i := range unique + repeats {
+				value := i % unique
+				id := fmt.Sprintf("706c16a4-a6bc-4936-8544-%012d", workers*1000+value)
+				raw := fmt.Sprintf(`{"batch_id":"%s","samples":[{"name":"request_duration_ms","labels":{"service":"checkout","route":"%s"},"timestamp":"%s","value":%d}]}`,
+					id, route, event, value+1)
+				senders.Go(func() {
+					<-startSubmissions
+					req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/batches", strings.NewReader(raw))
+					if err != nil {
+						results <- submitResult{err: err}
+						return
+					}
+					req.Header.Set("Content-Type", "application/json")
+					resp, err := server.Client().Do(req)
+					if err != nil {
+						results <- submitResult{err: err}
+						return
+					}
+					defer resp.Body.Close()
+					var body batchResponse
+					err = json.NewDecoder(resp.Body).Decode(&body)
+					results <- submitResult{status: resp.StatusCode, data: body, err: err}
+				})
+			}
+			close(startSubmissions)
+			senders.Wait()
+			close(results)
+			applied := make(map[string]bool, unique)
+			duplicates := 0
+			for result := range results {
+				if result.err != nil || result.status != http.StatusOK {
+					t.Fatalf("POST failed: %+v", result)
+				}
+				switch result.data.Result {
+				case app.BatchApplied:
+					if applied[result.data.ID] {
+						t.Fatalf("applied twice: %s", result.data.ID)
+					}
+					applied[result.data.ID] = true
+				case app.BatchDuplicate:
+					duplicates++
+				default:
+					t.Fatalf("unexpected result: %+v", result)
+				}
+			}
+			if len(applied) != unique || duplicates != repeats {
+				t.Fatalf("got %d applied and %d duplicate responses", len(applied), duplicates)
+			}
+			params := url.Values{
+				"name": {domain.RequestDurationMS}, "service": {"checkout"}, "route": {route},
+				"from": {start.Format(minuteLayout)}, "to": {start.Add(time.Minute).Format(minuteLayout)},
+			}
+			// Independent reference for the values 1 through 40, each counted once.
+			want := []windowResponse{{start.Format(minuteLayout), "40", "820", 1, 40, "20.500"}}
+			raw := request(t, ctx, server, http.MethodGet, "/v1/series/windows?"+params.Encode(), nil, http.StatusOK)
+			requireJSON(t, raw, want)
+		})
 	}
 }
