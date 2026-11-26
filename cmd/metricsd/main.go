@@ -13,6 +13,7 @@ import (
 
 	"github.com/shoksin/metric-aggregation/internal/adapters/httpapi"
 	"github.com/shoksin/metric-aggregation/internal/adapters/postgres"
+	"github.com/shoksin/metric-aggregation/internal/adapters/webui"
 	"github.com/shoksin/metric-aggregation/internal/app"
 	"github.com/shoksin/metric-aggregation/internal/observability"
 )
@@ -59,6 +60,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	defer listener.Close()
 	store := postgres.NewStore(pool)
 	service := app.NewService(store, store)
+	runs := app.NewRunRegistry(store)
 	telemetry := observability.New()
 	ingestion, err := app.NewIngestionPool(telemetry.InstrumentIngester(service, logger), cfg.workers, cfg.queueSize)
 	if err != nil {
@@ -67,16 +69,20 @@ func run(ctx context.Context, logger *slog.Logger) error {
 
 	telemetry.RegisterRuntime(ingestion.QueueDepth, cfg.queueSize, pool)
 
+	router := http.NewServeMux()
+	router.Handle("/", httpapi.New(ingestion, service, logger, httpapi.Config{
+		MaxRequests:    cfg.maxRequests,
+		CheckReady:     readiness(ctx, store.CheckReady),
+		ObserveRequest: telemetry.ObserveHTTP,
+		MetricsHandler: telemetry.Handler(),
+		Runs:           runs,
+	}))
+	webui.Register(router, runs, logger)
+
 	requests, cancelRequests := context.WithCancel(context.Background())
 	defer cancelRequests()
 	server := &http.Server{
-		Handler: httpapi.New(ingestion, service, logger, httpapi.Config{
-			MaxRequests:    cfg.maxRequests,
-			CheckReady:     readiness(ctx, store.CheckReady),
-			ObserveRequest: telemetry.ObserveHTTP,
-			MetricsHandler: telemetry.Handler(),
-			Runs:           app.NewRunRegistry(store),
-		}),
+		Handler:           router,
 		BaseContext:       func(net.Listener) context.Context { return requests },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,

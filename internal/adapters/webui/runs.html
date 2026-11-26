@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Сравнение прогонов · metricsd</title>
+  <link rel="stylesheet" href="/runs-assets/runs.css">
+  <script src="/runs-assets/chart.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">К основному содержанию</a>
+  <header class="topbar">
+    <div class="frame topbar-inner">
+      <a class="brand" href="/runs"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>metricsd</a>
+      <a class="nav-link" href="#history">История прогонов</a>
+    </div>
+  </header>
+  <main class="frame" id="main">
+    <header class="page-heading">
+      <h1>Сравнение прогонов</h1>
+      <p>Выберите два нагрузочных прогона, чтобы проверить, как изменилась производительность API.</p>
+    </header>
+
+    <form class="selector panel" method="get" action="/runs" aria-label="Выбор прогонов">
+      <label class="field">
+        <span><i class="swatch baseline" aria-hidden="true"></i>Базовая версия</span>
+        <select name="baseline" required {{if lt (len .Options) 2}}disabled{{end}}>
+          <option value="">Выберите прогон</option>
+          {{range .Options}}<option value="{{.ID}}" {{if eq .ID $.BaselineID}}selected{{end}}>{{runOption .}}</option>{{end}}
+        </select>
+      </label>
+      <label class="field">
+        <span><i class="swatch candidate" aria-hidden="true"></i>Новая версия</span>
+        <select name="candidate" required {{if lt (len .Options) 2}}disabled{{end}}>
+          <option value="">Выберите прогон</option>
+          {{range .Options}}<option value="{{.ID}}" {{if eq .ID $.CandidateID}}selected{{end}}>{{runOption .}}</option>{{end}}
+        </select>
+      </label>
+      <button type="submit" {{if lt (len .Options) 2}}disabled{{end}}>Сравнить</button>
+    </form>
+    {{if .Message}}<p class="notice" role="alert">{{.Message}}</p>{{end}}
+    {{if eq (len .History) 1}}<p class="hint selection-hint">Для сравнения нужен ещё один прогон.</p>{{end}}
+
+    {{with .Comparison}}
+      <section class="comparison" aria-labelledby="comparison-title">
+        {{if .Comparable}}
+          <div class="section-header comparison-header">
+            <div>
+              <h2 id="comparison-title"><code>{{.Baseline.Spec.Route}}</code></h2>
+              <p>{{.Baseline.Spec.Rate}} запр./с · {{.Baseline.Spec.DurationSeconds}} с · {{.Baseline.Spec.Environment}}{{if .Baseline.Spec.WarmupSeconds}} · прогрев {{.Baseline.Spec.WarmupSeconds}} с{{end}}</p>
+            </div>
+            {{if .Verdict}}<span class="verdict {{.Tone}}">{{.Verdict}}</span>{{end}}
+          </div>
+          {{if .Notice}}<p class="notice" role="status">{{.Notice}}</p>{{end}}
+          <div class="metrics">
+            <article class="metric panel">
+              <h3>Задержка p95</h3>
+              <p class="pair"><span>{{p95 .BaselineProfile.Summary.P95}}</span><span aria-hidden="true">→</span><span>{{p95 .CandidateProfile.Summary.P95}}</span></p>
+              {{if .Change}}<p class="metric-note">Разница <strong>{{.Change}}</strong></p>{{else}}<p class="metric-note">Диапазон доступен при полной гистограмме</p>{{end}}
+            </article>
+            <article class="metric panel">
+              <h3>Доля ошибок</h3>
+              <p class="pair"><span>{{errorRate .BaselineProfile.Summary.ErrorRate}}</span><span aria-hidden="true">→</span><span>{{errorRate .CandidateProfile.Summary.ErrorRate}}</span></p>
+              <p class="metric-note">Запросы вне 2xx и без ответа</p>
+            </article>
+            <article class="metric panel">
+              <h3>Учтено замеров</h3>
+              <p class="pair"><span>{{.Baseline.AcceptedSamples}}</span><span aria-hidden="true">→</span><span>{{.Candidate.AcceptedSamples}}</span></p>
+              <p class="metric-note">Уникальные измерения из принятых пакетов</p>
+            </article>
+          </div>
+          {{if .Chart}}
+          <figure class="chart panel">
+            <figcaption class="section-header chart-heading">
+              <div>
+                <h3>Задержка p95 по минутам</h3>
+                <p>Отсчёт для каждого прогона начинается с его первого окна.</p>
+              </div>
+              <ul class="legend" aria-label="Версии">
+                <li><i class="swatch baseline" aria-hidden="true"></i><span>{{.Baseline.Spec.Revision}}</span></li>
+                <li><i class="swatch candidate" aria-hidden="true"></i><span>{{.Candidate.Spec.Revision}}</span></li>
+              </ul>
+            </figcaption>
+            <canvas data-chart="{{.Chart}}" role="img" aria-label="График p95 по минутам. Точные диапазоны показаны в деталях маршрута."></canvas>
+            <noscript><p>Поминутные значения доступны в деталях маршрута.</p></noscript>
+          </figure>
+          {{end}}
+          {{if .Rows}}
+          <details class="route panel">
+            <summary><span>Детали маршрута <code>{{.Baseline.Spec.Route}}</code></span></summary>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Поминутная статистика">
+              <table>
+                <thead>
+                  <tr><th scope="col">Минута</th><th scope="col">p95 базовой</th><th scope="col">p95 новой</th><th scope="col">Ошибки базовой</th><th scope="col">Ошибки новой</th></tr>
+                </thead>
+                <tbody>
+                  {{range .Rows}}<tr><th scope="row">{{.Minute}}</th><td>{{windowP95 .Baseline}}</td><td>{{windowP95 .Candidate}}</td><td>{{windowRate .Baseline}}</td><td>{{windowRate .Candidate}}</td></tr>{{end}}
+                </tbody>
+              </table>
+            </div>
+          </details>
+          {{end}}
+        {{else}}
+          <div class="notice notice-block">
+            <h2 id="comparison-title">Сравнение недоступно</h2>
+            <ul>{{range .Issues}}<li>{{.}}</li>{{end}}</ul>
+          </div>
+        {{end}}
+      </section>
+    {{end}}
+
+    <section id="history" class="history" aria-labelledby="history-title">
+      <header class="section-header">
+        <h2 id="history-title">История прогонов</h2>
+        {{if .History}}<span class="hint">До 50 последних · UTC</span>{{end}}
+      </header>
+      {{if .History}}
+        <div class="panel table-scroll" tabindex="0" role="region" aria-label="Таблица прогонов">
+          <table>
+            <thead><tr><th scope="col">Версия</th><th scope="col">Маршрут</th><th scope="col">Нагрузка</th><th scope="col">Состояние</th><th scope="col">Замеры</th><th scope="col">Регистрация</th></tr></thead>
+            <tbody>
+              {{range .History}}
+              <tr>
+                <th scope="row">{{.Spec.Revision}}<small>{{.Spec.Environment}} · {{scenario .Spec.Scenario}}</small></th>
+                <td><code>{{.Spec.Route}}</code></td>
+                <td>{{.Spec.Rate}} запр./с · {{.Spec.DurationSeconds}} с{{if .Spec.WarmupSeconds}}<small>Прогрев {{.Spec.WarmupSeconds}} с</small>{{end}}</td>
+                <td><span class="status status-{{.Status}}">{{status .Status}}</span></td>
+                <td class="numeric">{{.AcceptedSamples}}{{with .Result}} / {{.ExpectedSamples}}{{end}}</td>
+                <td class="date"><time datetime="{{isoDate .CreatedAt}}">{{date .CreatedAt}}</time></td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      {{else if not .Message}}
+        <div class="panel empty"><h3>Пока нет прогонов</h3><p>Запустите сравнение версий через k6. Сохранённые прогоны появятся здесь.</p></div>
+      {{end}}
+    </section>
+  </main>
+</body>
+</html>

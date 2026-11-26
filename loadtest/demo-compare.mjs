@@ -30,9 +30,10 @@ const candidate = startTarget(95, 5);
 try {
   await Promise.all([once(baseline, 'listening'), once(candidate, 'listening')]);
   const target = (server) => 'http://127.0.0.1:' + server.address().port + '/checkout';
+  const duration = process.env.COMPARE_DEMO_SECONDS ?? '4';
   const { stdout } = await run(process.execPath, [comparison], {
     env: { ...process.env, BASELINE_URL: target(baseline), CANDIDATE_URL: target(candidate),
-      COMPARE_RATE: '5', COMPARE_DURATION: '4', COMPARE_VERIFY_RETRY: '1' },
+      COMPARE_RATE: '5', COMPARE_DURATION: duration, COMPARE_VERIFY_RETRY: '1' },
   });
   process.stdout.write(stdout);
   const directory = stdout.match(/^Comparison files: (.+)$/m)?.[1];
@@ -51,6 +52,9 @@ try {
     assert.match(arm.runId, /^[\da-f-]{36}$/);
   }
   console.log('Откройте ' + join(directory, 'index.html'));
+  console.log('Страница сравнения: /runs?' + new URLSearchParams({
+    baseline: result.baseline.runId, candidate: result.candidate.runId,
+  }));
 } catch (error) {
   process.stderr.write(error.stderr ?? '');
   console.error(error.message);

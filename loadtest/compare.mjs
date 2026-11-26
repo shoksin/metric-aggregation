@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -45,7 +45,11 @@ function configuration() {
   const rate = integer('COMPARE_RATE', 10, 500);
   const duration = integer('COMPARE_DURATION', 15, 600);
   if (rate * duration > 60_000) throw new Error('Comparison is limited to 60000 requests per version');
-  return { baseline, candidate, collector: collector.origin, route: baseline.pathname, rate, duration };
+  // Keep the request shape comparable without storing query values in the registry.
+  const scenarioName = baseline.search
+    ? 'single-get@' + createHash('sha256').update(baseline.search).digest('hex')
+    : 'single-get';
+  return { baseline, candidate, collector: collector.origin, route: baseline.pathname, rate, duration, scenarioName };
 }
 
 function runK6(target, config, raw, summary) {
@@ -166,7 +170,7 @@ async function publish(config, measured, directory) {
   const path = '/v1/runs/' + runId;
   const spec = {
     revision: process.env[label === 'baseline' ? 'BASELINE_REVISION' : 'CANDIDATE_REVISION'] ?? label,
-    scenario: 'single-get', route: config.route, environment: process.env.COMPARE_ENVIRONMENT ?? 'local',
+    scenario: config.scenarioName, route: config.route, environment: process.env.COMPARE_ENVIRONMENT ?? 'local',
     rate: config.rate, duration_seconds: config.duration, warmup_seconds: 0,
   };
   let expectedSum = 0;
