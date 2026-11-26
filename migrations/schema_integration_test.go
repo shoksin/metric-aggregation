@@ -5,8 +5,6 @@ package migrations_test
 import (
 	"context"
 	"errors"
-	"net/url"
-	"os"
 	"slices"
 	"testing"
 	"time"
@@ -14,42 +12,15 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
-	"github.com/testcontainers/testcontainers-go"
-	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
-	"github.com/testcontainers/testcontainers-go/wait"
 
-	"github.com/shoksin/metric-aggregation/internal/adapters/postgres"
+	"github.com/shoksin/metric-aggregation/internal/testpostgres"
 	"github.com/shoksin/metric-aggregation/migrations"
 )
 
 func TestPostgresSchema(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	options := []testcontainers.ContainerCustomizer{tcpostgres.BasicWaitStrategies()}
-	params := []string{"sslmode=disable", "pool_max_conns=2", "connect_timeout=5"}
-	if os.Getenv("METRICSD_TEST_UNIX_SOCKET") == "1" {
-		// A local Linux daemon can share the socket when TCP forwarding is unavailable.
-		dir := t.TempDir()
-		options = []testcontainers.ContainerCustomizer{
-			testcontainers.WithWaitStrategy(wait.ForLog("database system is ready to accept connections").WithOccurrence(2)),
-			testcontainers.WithMounts(testcontainers.BindMount(dir, "/var/run/postgresql")),
-		}
-		params = append(params, "host="+url.QueryEscape(dir), "port=5432")
-	}
-	ctr, err := tcpostgres.Run(ctx, "postgres:17.12-alpine", options...)
-	testcontainers.CleanupContainer(t, ctr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dsn, err := ctr.ConnectionString(ctx, params...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := postgres.OpenPool(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := testpostgres.Open(t, ctx)
 	db := stdlib.OpenDBFromPool(pool)
 	defer db.Close()
 	n, err := migrations.Up(ctx, db)
