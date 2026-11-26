@@ -172,7 +172,7 @@ type outcome struct {
 }
 
 func submit(ctx context.Context, service *app.Service, op operation, now time.Time) outcome {
-	status, err := service.Ingest(ctx, batchID(op.number), []byte(op.body), op.samples, now)
+	status, err := service.Ingest(ctx, app.IngestRequest{ID: batchID(op.number), Body: []byte(op.body), Samples: op.samples, Now: now})
 	return outcome{status, err}
 }
 

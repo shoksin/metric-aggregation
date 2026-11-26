@@ -16,6 +16,10 @@ func (f retentionStoreFunc) PurgeExpired(ctx context.Context, _, _ time.Time, _ 
 	return f(ctx)
 }
 
+func (f retentionStoreFunc) PurgeRuns(ctx context.Context, _ time.Time, _ int) (int, error) {
+	return 0, ctx.Err()
+}
+
 func TestRetentionStopsWhenLifecycleIsCancelled(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

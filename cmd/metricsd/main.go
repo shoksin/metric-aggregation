@@ -75,6 +75,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 			CheckReady:     readiness(ctx, store.CheckReady),
 			ObserveRequest: telemetry.ObserveHTTP,
 			MetricsHandler: telemetry.Handler(),
+			Runs:           app.NewRunRegistry(store),
 		}),
 		BaseContext:       func(net.Listener) context.Context { return requests },
 		ReadHeaderTimeout: 5 * time.Second,

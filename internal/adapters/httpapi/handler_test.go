@@ -52,7 +52,7 @@ type testService struct {
 	ingest func(context.Context) (app.BatchResult, error)
 }
 
-func (s testService) Ingest(ctx context.Context, _ string, _ []byte, _ []domain.Sample, _ time.Time) (app.BatchResult, error) {
+func (s testService) Ingest(ctx context.Context, _ app.IngestRequest) (app.BatchResult, error) {
 	return s.ingest(ctx)
 }
 

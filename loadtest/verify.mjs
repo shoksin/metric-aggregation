@@ -4,14 +4,14 @@ import { classifyResponse, makeBatch, metricName, seriesRoute } from './workload
 
 const retryLimit = 3;
 
-export async function recoverBatch(baseURL, batchId, body, send = fetch) {
+export async function recoverBatch(baseURL, batchId, body, send = fetch, path = '/v1/batches') {
   const retries = [];
   for (let i = 0; i < retryLimit; i++) {
     let status = 0;
     let data;
     let error;
     try {
-      const response = await send(`${baseURL}/v1/batches`, {
+      const response = await send(baseURL + path, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body, redirect: 'manual', signal: AbortSignal.timeout(17_000),
       });
@@ -69,7 +69,7 @@ export async function verifyWindows(config, confirmedIterations, request) {
   const expected = referenceWindows(config, confirmedIterations);
   const minuteMs = 60_000;
   const start = Math.floor(config.eventStartMs / minuteMs) * minuteMs;
-  const last = config.eventStartMs + config.durationSeconds * 1000;
+  const last = config.eventStartMs + ((config.warmupSeconds ?? 0) + config.durationSeconds) * 1000;
   const end = (Math.floor(last / minuteMs) + 1) * minuteMs;
   const minute = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
   const range = { from: minute(start), to: minute(end) };

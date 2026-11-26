@@ -5,14 +5,12 @@ import (
 	"errors"
 	"testing"
 	"time"
-
-	"github.com/shoksin/metric-aggregation/internal/domain"
 )
 
 type ingesterFunc func(context.Context, string) (BatchResult, error)
 
-func (f ingesterFunc) Ingest(ctx context.Context, id string, _ []byte, _ []domain.Sample, _ time.Time) (BatchResult, error) {
-	return f(ctx, id)
+func (f ingesterFunc) Ingest(ctx context.Context, request IngestRequest) (BatchResult, error) {
+	return f(ctx, request.ID)
 }
 
 func TestIngestionPoolCancellationAndDrain(t *testing.T) {
@@ -42,7 +40,7 @@ func TestIngestionPoolCancellationAndDrain(t *testing.T) {
 	send := func(request context.Context, id string) <-chan ingestionResult {
 		result := make(chan ingestionResult, 1)
 		go func() {
-			batch, err := pool.Ingest(request, id, nil, nil, time.Time{})
+			batch, err := pool.Ingest(request, IngestRequest{ID: id})
 			result <- ingestionResult{batch, err}
 		}()
 		return result
@@ -86,7 +84,7 @@ func TestIngestionPoolCancellationAndDrain(t *testing.T) {
 	}
 
 	pool.Close()
-	if _, err := pool.Ingest(ctx, "late", nil, nil, time.Time{}); !errors.Is(err, ErrIngestionStopping) {
+	if _, err := pool.Ingest(ctx, IngestRequest{ID: "late"}); !errors.Is(err, ErrIngestionStopping) {
 		t.Fatalf("submission after closing: %v", err)
 	}
 	waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Millisecond)
@@ -127,7 +125,7 @@ func TestIngestionPoolRejectsExpiredSubmission(t *testing.T) {
 	}()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := pool.Ingest(ctx, "expired", nil, nil, time.Time{}); !errors.Is(err, context.Canceled) {
+	if _, err := pool.Ingest(ctx, IngestRequest{ID: "expired"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-cancelled submission: %v", err)
 	}
 }

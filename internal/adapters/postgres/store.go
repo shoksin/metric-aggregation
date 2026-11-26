@@ -36,8 +36,12 @@ func (s *Store) ApplyBatch(ctx context.Context, batch app.Batch) (app.BatchResul
 		if !batch.EventTimeValid {
 			return app.ErrEventTimeOutOfRange
 		}
-		if err := upsertWindows(ctx, tx, batch.Windows); err != nil {
-			return fmt.Errorf("upsert metric windows: %w", err)
+		if batch.RunID == "" {
+			if err := upsertWindows(ctx, tx, batch.Windows); err != nil {
+				return fmt.Errorf("upsert metric windows: %w", err)
+			}
+		} else if err := applyRunWindows(ctx, tx, batch); err != nil {
+			return err
 		}
 
 		// Start the retention period as close to commit as possible, after
@@ -128,6 +132,10 @@ func (s *Store) ReadWindows(ctx context.Context, series domain.SeriesKey, from, 
 		FROM metric_windows
 		WHERE metric_name = $1 AND service = $2 AND route = $3 AND window_start >= $4 AND window_start < $5
 		ORDER BY window_start`, series.Name(), series.Service(), series.Route(), from, to)
+	return readWindows(rows, err)
+}
+
+func readWindows(rows pgx.Rows, err error) ([]app.Window, error) {
 	if err != nil {
 		return nil, fmt.Errorf("query metric windows: %w", err)
 	}

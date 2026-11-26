@@ -1,8 +1,8 @@
 openapi: 3.1.1
 info:
   title: metricsd
-  version: 0.1.0
-  description: Приём числовых измерений и чтение минутных агрегатов в доверенной сети стенда.
+  version: 0.2.0
+  description: Приём измерений, чтение минутных агрегатов и регистрация нагрузочных прогонов в доверенной сети стенда.
 servers:
   - url: http://localhost:8080
 paths:
@@ -169,8 +169,173 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '503': {$ref: '#/components/responses/StorageUnavailable'}
 
+  /v1/runs:
+    get:
+      operationId: listRuns
+      summary: Получить историю нагрузочных прогонов
+      description: До 50 последних записей в порядке убывания времени регистрации.
+      responses:
+        '200':
+          description: Прогоны.
+          content:
+            application/json:
+              schema: {type: array, maxItems: 50, items: {$ref: '#/components/schemas/Run'}}
+        '503': {$ref: '#/components/responses/StorageUnavailable'}
+
+  /v1/runs/{run_id}:
+    parameters:
+      - {$ref: '#/components/parameters/RunID'}
+    put:
+      operationId: registerRun
+      summary: Зарегистрировать прогон
+      description: Клиент генерирует run_id. Повтор с теми же параметрами возвращает сохранённый прогон. Изменение параметров этого ID даёт 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RunSpec'}
+      responses:
+        '200': {$ref: '#/components/responses/Run'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '409': {$ref: '#/components/responses/RunConflict'}
+        '413': {$ref: '#/components/responses/BodyTooLarge'}
+        '503': {$ref: '#/components/responses/StorageUnavailable'}
+    get:
+      operationId: getRun
+      summary: Получить параметры и состояние прогона
+      responses:
+        '200': {$ref: '#/components/responses/Run'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/RunNotFound'}
+        '503': {$ref: '#/components/responses/StorageUnavailable'}
+
+  /v1/runs/{run_id}/batches:
+    parameters:
+      - {$ref: '#/components/parameters/RunID'}
+    post:
+      operationId: ingestRunBatch
+      summary: Записать пакет измерений прогона
+      description: |
+        Все замеры должны иметь метку service со значением compare-<run_id>
+        и маршрут прогона. Ограничения на тело, возраст событий и срок повторов
+        совпадают с /v1/batches. Для повтора укажите тот же run_id, batch_id
+        и тело. После завершения принимаются известные повторы. Новый пакет
+        для завершённого прогона получает 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Batch'}
+      responses:
+        '200': {$ref: '#/paths/~1v1~1batches/post/responses/200'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/RunNotFound'}
+        '409':
+          description: Повтор ID с другим телом или другим путём, закрытый прогон или исчерпанный лимит измерений.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '413': {$ref: '#/paths/~1v1~1batches/post/responses/413'}
+        '422': {$ref: '#/paths/~1v1~1batches/post/responses/422'}
+        '429': {$ref: '#/paths/~1v1~1batches/post/responses/429'}
+        '503': {$ref: '#/components/responses/StorageUnavailable'}
+
+  /v1/runs/{run_id}/result:
+    parameters:
+      - {$ref: '#/components/parameters/RunID'}
+    put:
+      operationId: finishRun
+      summary: Зафиксировать результат прогона
+      description: |
+        Вызов завершает приём новых пакетов. Состояние complete требует хотя бы
+        одного замера, совпадения числа и суммы замеров и нуля пропущенных
+        итераций. Иначе состояние incomplete. Повтор с тем же манифестом
+        возвращает прежний результат. Другой манифест даёт 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RunResult'}
+      responses:
+        '200': {$ref: '#/components/responses/Run'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/RunNotFound'}
+        '409': {$ref: '#/components/responses/RunConflict'}
+        '413': {$ref: '#/components/responses/BodyTooLarge'}
+        '503': {$ref: '#/components/responses/StorageUnavailable'}
+
+  /v1/runs/{run_id}/windows:
+    parameters:
+      - {$ref: '#/components/parameters/RunID'}
+    get:
+      operationId: listRunWindows
+      summary: Прочитать минутные окна прогона
+      description: Полуоткрытый интервал продолжительностью до 24 часов.
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/Minute'}
+        - name: to
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/Minute'}
+      responses:
+        '200':
+          description: Окна по возрастанию времени.
+          content:
+            application/json:
+              schema: {type: array, maxItems: 1440, items: {$ref: '#/components/schemas/Window'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/RunNotFound'}
+        '503': {$ref: '#/components/responses/StorageUnavailable'}
+
 components:
+  parameters:
+    RunID:
+      name: run_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/BatchID'}
   schemas:
+    RunSpec:
+      type: object
+      additionalProperties: false
+      required: [revision, scenario, route, environment, rate, duration_seconds, warmup_seconds]
+      properties:
+        revision: {type: string, minLength: 1, maxLength: 128}
+        scenario: {type: string, minLength: 1, maxLength: 128}
+        route: {$ref: '#/components/schemas/RouteLabel'}
+        environment: {type: string, minLength: 1, maxLength: 128}
+        rate: {type: integer, minimum: 1, maximum: 500}
+        duration_seconds: {type: integer, minimum: 1, maximum: 600}
+        warmup_seconds: {type: integer, minimum: 0, maximum: 3600}
+      description: Длительность в секундах, частота в запросах в секунду. Произведение частоты и длительности не превышает 60000.
+    RunResult:
+      type: object
+      additionalProperties: false
+      required: [expected_samples, expected_sum_ms, dropped_iterations]
+      properties:
+        expected_samples: {type: integer, minimum: 0, maximum: 60001}
+        expected_sum_ms:
+          type: integer
+          minimum: 0
+          maximum: 5184086400000
+          description: Сумма исходных длительностей. Ограничена произведением числа замеров на максимальную длительность точки.
+        dropped_iterations: {type: integer, minimum: 0, maximum: 60001}
+    Run:
+      type: object
+      additionalProperties: false
+      required: [run_id, spec, status, accepted_samples, accepted_sum_ms, created_at]
+      properties:
+        run_id: {$ref: '#/components/schemas/BatchID'}
+        spec: {$ref: '#/components/schemas/RunSpec'}
+        status: {type: string, enum: [running, complete, incomplete]}
+        accepted_samples: {type: integer, minimum: 0, maximum: 60001}
+        accepted_sum_ms: {type: integer, minimum: 0, maximum: 5184086400000}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        finished_at: {$ref: '#/components/schemas/Timestamp'}
+        result: {$ref: '#/components/schemas/RunResult'}
     Health:
       type: object
       additionalProperties: false
@@ -265,12 +430,32 @@ components:
       properties:
         code:
           type: string
-          enum: [invalid_request, batch_conflict, body_too_large, event_time_out_of_range, overloaded, storage_unavailable]
+          enum: [invalid_request, batch_conflict, body_too_large, event_time_out_of_range, overloaded, storage_unavailable, run_not_found, run_conflict]
         message:
           type: string
           minLength: 1
           description: Пояснение для человека. Клиент выбирает поведение по HTTP-статусу и code.
   responses:
+    Run:
+      description: Сохранённые параметры и состояние прогона.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Run'}
+    RunNotFound:
+      description: Прогон не найден.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    RunConflict:
+      description: Запрос конфликтует с сохранёнными параметрами, лимитами или завершённым состоянием прогона.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    BodyTooLarge:
+      description: Тело запроса превышает 4096 байт.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
     HealthOK:
       description: Проверка пройдена.
       content:

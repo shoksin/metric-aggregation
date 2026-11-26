@@ -12,6 +12,8 @@ func (s *Store) CheckReady(ctx context.Context) error {
 	err := s.pool.QueryRow(ctx, `
 		SELECT to_regclass('processed_batches') IS NOT NULL
 		   AND to_regclass('metric_windows') IS NOT NULL
+		   AND to_regclass('test_runs') IS NOT NULL
+		   AND to_regclass('run_windows') IS NOT NULL
 		   AND current_setting('transaction_read_only') = 'off'`).Scan(&ready)
 	if err != nil {
 		return fmt.Errorf("check postgres readiness: %w", err)

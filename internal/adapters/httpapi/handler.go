@@ -32,6 +32,7 @@ type Config struct {
 	CheckReady     func(context.Context) error
 	ObserveRequest func(route string, status int, duration time.Duration)
 	MetricsHandler http.Handler
+	Runs           *app.RunRegistry
 }
 
 type handler struct {
@@ -40,12 +41,13 @@ type handler struct {
 	log        *slog.Logger
 	writes     chan struct{}
 	checkReady func(context.Context) error
+	runs       *app.RunRegistry
 }
 
 func New(ingest app.Ingester, windows WindowLister, logger *slog.Logger, cfg Config) http.Handler {
 	h := &handler{
 		ingest: ingest, windows: windows, log: logger,
-		writes: make(chan struct{}, cfg.MaxRequests), checkReady: cfg.CheckReady,
+		writes: make(chan struct{}, cfg.MaxRequests), checkReady: cfg.CheckReady, runs: cfg.Runs,
 	}
 	router := chi.NewRouter()
 	for _, route := range []struct {
@@ -61,6 +63,9 @@ func New(ingest app.Ingester, windows WindowLister, logger *slog.Logger, cfg Con
 	}
 	if cfg.MetricsHandler != nil {
 		router.Method(http.MethodGet, "/metrics", cfg.MetricsHandler)
+	}
+	if h.runs != nil {
+		h.registerRunRoutes(router, cfg.ObserveRequest)
 	}
 	return router
 }
@@ -102,7 +107,7 @@ func (h *handler) postBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+	ctx, cancel := requestContext(r)
 	defer cancel()
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -120,7 +125,9 @@ func (h *handler) postBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.ingest.Ingest(ctx, id, body, samples, now)
+	result, err := h.ingest.Ingest(ctx, app.IngestRequest{
+		ID: id, RunID: chi.URLParam(r, "run_id"), Body: body, Samples: samples, Now: now,
+	})
 	if err != nil {
 		h.appError(w, r, err, slog.String("batch_id", id))
 		return
@@ -138,7 +145,7 @@ func (h *handler) getWindows(w http.ResponseWriter, r *http.Request) {
 		h.invalidRequest(w)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+	ctx, cancel := requestContext(r)
 	defer cancel()
 	windows, err := h.windows.ListWindows(ctx, query.series, query.from, query.to)
 	if err != nil {
@@ -146,6 +153,10 @@ func (h *handler) getWindows(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.writeWindows(w, windows)
+}
+
+func (h *handler) writeWindows(w http.ResponseWriter, windows []app.Window) {
 	result := make([]windowResponse, 0, len(windows))
 	for _, window := range windows {
 		avg, _ := window.Stats.AverageMillis()
@@ -159,6 +170,10 @@ func (h *handler) getWindows(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	h.writeJSON(w, http.StatusOK, result)
+}
+
+func requestContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(r.Context(), requestTimeout)
 }
 
 type batchResponse struct {
@@ -201,6 +216,10 @@ func (h *handler) appError(w http.ResponseWriter, r *http.Request, err error, at
 		h.invalidRequest(w)
 	case errors.Is(err, app.ErrEventTimeOutOfRange):
 		h.writeError(w, http.StatusUnprocessableEntity, "event_time_out_of_range", "Event time is outside the ingestion interval.")
+	case errors.Is(err, app.ErrRunNotFound):
+		h.writeError(w, http.StatusNotFound, "run_not_found", "Run does not exist.")
+	case errors.Is(err, app.ErrRunConflict):
+		h.writeError(w, http.StatusConflict, "run_conflict", "Request conflicts with the run metadata, limits or final state.")
 	default:
 		if r.Context().Err() == nil {
 			attrs = append(attrs, slog.String("method", r.Method), slog.String("path", r.URL.Path), slog.Any("error", err))

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/shoksin/metric-aggregation/internal/app"
-	"github.com/shoksin/metric-aggregation/internal/domain"
 )
 
 type shutdownIngester struct {
@@ -18,8 +17,8 @@ type shutdownIngester struct {
 	release <-chan struct{}
 }
 
-func (i *shutdownIngester) Ingest(ctx context.Context, id string, _ []byte, _ []domain.Sample, _ time.Time) (app.BatchResult, error) {
-	if id == "/running" {
+func (i *shutdownIngester) Ingest(ctx context.Context, request app.IngestRequest) (app.BatchResult, error) {
+	if request.ID == "/running" {
 		close(i.entered)
 		select {
 		case <-i.release:
@@ -66,7 +65,7 @@ func TestServeDrainsActiveAndQueuedRequests(t *testing.T) {
 	server := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return requests },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			result, err := pool.Ingest(r.Context(), r.URL.Path, nil, nil, time.Time{})
+			result, err := pool.Ingest(r.Context(), app.IngestRequest{ID: r.URL.Path})
 			if err != nil {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return

@@ -37,3 +37,17 @@ func (s *Store) PurgeExpired(ctx context.Context, batchCutoff, windowCutoff time
 	}
 	return batches, windows, nil
 }
+
+func (s *Store) PurgeRuns(ctx context.Context, cutoff time.Time, limit int) (int, error) {
+	tag, err := s.pool.Exec(ctx, `
+		WITH expired AS (
+		    SELECT run_id FROM test_runs WHERE COALESCE(finished_at, created_at) <= $1
+		    ORDER BY COALESCE(finished_at, created_at) LIMIT $2 FOR UPDATE SKIP LOCKED
+		)
+		DELETE FROM test_runs AS run USING expired WHERE run.run_id = expired.run_id`,
+		cutoff.Truncate(time.Microsecond), limit)
+	if err != nil {
+		return 0, fmt.Errorf("purge expired runs: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
+}

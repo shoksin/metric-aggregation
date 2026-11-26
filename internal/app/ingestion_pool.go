@@ -15,15 +15,20 @@ var (
 )
 
 type Ingester interface {
-	Ingest(context.Context, string, []byte, []domain.Sample, time.Time) (BatchResult, error)
+	Ingest(context.Context, IngestRequest) (BatchResult, error)
+}
+
+type IngestRequest struct {
+	ID      string
+	RunID   string
+	Body    []byte
+	Samples []domain.Sample
+	Now     time.Time
 }
 
 type ingestionJob struct {
 	ctx     context.Context
-	id      string
-	body    []byte
-	samples []domain.Sample
-	now     time.Time
+	request IngestRequest
 	reply   chan ingestionResult
 }
 
@@ -53,7 +58,7 @@ func NewIngestionPool(ingester Ingester, workers, queueSize int) (*IngestionPool
 				if job.ctx.Err() != nil {
 					continue
 				}
-				batch, err := ingester.Ingest(job.ctx, job.id, job.body, job.samples, job.now)
+				batch, err := ingester.Ingest(job.ctx, job.request)
 				job.reply <- ingestionResult{batch: batch, err: err}
 			}
 		})
@@ -67,9 +72,9 @@ func NewIngestionPool(ingester Ingester, workers, queueSize int) (*IngestionPool
 
 // Ingest borrows body and samples until the caller and worker finish using
 // them. Callers submit private request data and may not modify it after submission.
-func (p *IngestionPool) Ingest(ctx context.Context, id string, body []byte, samples []domain.Sample, now time.Time) (BatchResult, error) {
+func (p *IngestionPool) Ingest(ctx context.Context, request IngestRequest) (BatchResult, error) {
 	job := ingestionJob{
-		ctx: ctx, id: id, body: body, samples: samples, now: now,
+		ctx: ctx, request: request,
 		reply: make(chan ingestionResult, 1), // a departed client cannot block the worker
 	}
 	if err := p.submit(job); err != nil {

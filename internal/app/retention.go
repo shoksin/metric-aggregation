@@ -10,11 +10,13 @@ const (
 	windowRetention = 7 * 24 * time.Hour
 	retentionLimit  = 1000
 	retentionPasses = 16
+	runPurgeLimit   = 16
 )
 
 type RetentionStore interface {
 	// PurgeExpired removes at most limit rows per table and returns their counts.
 	PurgeExpired(ctx context.Context, batchCutoff, windowCutoff time.Time, limit int) (batches, windows int, err error)
+	PurgeRuns(ctx context.Context, cutoff time.Time, limit int) (int, error)
 }
 
 type Retention struct {
@@ -36,6 +38,15 @@ func (r *Retention) Sweep(ctx context.Context, now time.Time) error {
 			return err
 		}
 		if batches < retentionLimit && windows < retentionLimit {
+			break
+		}
+	}
+	for range retentionPasses {
+		runs, err := r.store.PurgeRuns(ctx, now.Add(-windowRetention), runPurgeLimit)
+		if err != nil {
+			return err
+		}
+		if runs < runPurgeLimit {
 			break
 		}
 	}

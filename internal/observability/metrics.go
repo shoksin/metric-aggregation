@@ -14,7 +14,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/shoksin/metric-aggregation/internal/app"
-	"github.com/shoksin/metric-aggregation/internal/domain"
 )
 
 const namespace = "metricsd"
@@ -97,19 +96,19 @@ type ingester struct {
 	logger  *slog.Logger
 }
 
-func (i *ingester) Ingest(ctx context.Context, id string, body []byte, samples []domain.Sample, now time.Time) (app.BatchResult, error) {
-	result, err := i.next.Ingest(ctx, id, body, samples, now)
+func (i *ingester) Ingest(ctx context.Context, request app.IngestRequest) (app.BatchResult, error) {
+	result, err := i.next.Ingest(ctx, request)
 	if err != nil {
 		return result, err
 	}
 	switch result {
 	case app.BatchApplied:
-		i.metrics.samples.Add(float64(len(samples)))
+		i.metrics.samples.Add(float64(len(request.Samples)))
 	case app.BatchDuplicate, app.BatchConflict:
 	default:
 		return result, nil
 	}
 	i.metrics.batches.WithLabelValues(string(result)).Inc()
-	i.logger.DebugContext(ctx, "batch completed", "batch_id", id, "result", result, "samples", len(samples))
+	i.logger.DebugContext(ctx, "batch completed", "batch_id", request.ID, "result", result, "samples", len(request.Samples))
 	return result, nil
 }

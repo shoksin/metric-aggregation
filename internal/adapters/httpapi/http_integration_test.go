@@ -129,7 +129,7 @@ func request(t *testing.T, ctx context.Context, server *httptest.Server, method,
 	if err != nil {
 		t.Fatal(err)
 	}
-	if method == http.MethodPost {
+	if method == http.MethodPost || method == http.MethodPut {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := server.Client().Do(req)
