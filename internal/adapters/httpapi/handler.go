@@ -119,14 +119,15 @@ func (h *handler) postBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	id, samples, err := decodeBatch(body)
+	runID := chi.URLParam(r, "run_id")
+	id, samples, err := decodeBatch(body, runID != "")
 	if err != nil {
 		h.invalidRequest(w)
 		return
 	}
 
 	result, err := h.ingest.Ingest(ctx, app.IngestRequest{
-		ID: id, RunID: chi.URLParam(r, "run_id"), Body: body, Samples: samples, Now: now,
+		ID: id, RunID: runID, Body: body, Samples: samples, Now: now,
 	})
 	if err != nil {
 		h.appError(w, r, err, slog.String("batch_id", id))

@@ -47,6 +47,7 @@ type Sample struct {
 	Series    SeriesKey
 	Timestamp time.Time
 	Value     int64 // milliseconds
+	Status    HTTPStatus
 }
 
 type WindowKey struct {

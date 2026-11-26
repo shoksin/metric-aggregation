@@ -68,6 +68,7 @@ type RunStore interface {
 	ReadRuns(context.Context) ([]Run, error)
 	FinishRun(context.Context, string, RunResult) (Run, error)
 	ReadRunWindows(context.Context, string, time.Time, time.Time) ([]Window, error)
+	ReadRunProfile(context.Context, string) ([]ProfiledWindow, error)
 }
 
 type RunRegistry struct {

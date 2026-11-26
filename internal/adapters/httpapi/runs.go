@@ -25,6 +25,7 @@ func (h *handler) registerRunRoutes(router *chi.Mux, observe func(string, int, t
 		{http.MethodPut, "/v1/runs/{run_id}", h.putRun},
 		{http.MethodPut, "/v1/runs/{run_id}/result", h.putRunResult},
 		{http.MethodGet, "/v1/runs/{run_id}/windows", h.getRunWindows},
+		{http.MethodGet, "/v1/runs/{run_id}/statistics", h.getRunProfile},
 		{http.MethodPost, "/v1/runs/{run_id}/batches", h.postBatch},
 	} {
 		router.MethodFunc(route.method, route.pattern, observeHTTP(route.pattern, route.handler, observe))
@@ -109,6 +110,17 @@ func (h *handler) getRunWindows(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.writeWindows(w, windows)
+}
+
+func (h *handler) getRunProfile(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := requestContext(r)
+	defer cancel()
+	profile, err := h.runs.Profile(ctx, chi.URLParam(r, "run_id"))
+	if err != nil {
+		h.appError(w, r, err)
+		return
+	}
+	h.writeJSON(w, http.StatusOK, profile)
 }
 
 func (h *handler) decodeRunBody(w http.ResponseWriter, r *http.Request, fields map[string]any, integers map[string]*int64) bool {

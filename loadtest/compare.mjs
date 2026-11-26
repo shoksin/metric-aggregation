@@ -80,7 +80,6 @@ async function measure(config, target, directory, label) {
   await runK6(target, config, raw, summaryFile);
   const summary = JSON.parse(await readFile(summaryFile, 'utf8'));
   const samples = [];
-  let failures = 0;
   const file = createReadStream(raw);
   const json = createGunzip();
   file.on('error', (error) => json.destroy(error));
@@ -91,17 +90,18 @@ async function measure(config, target, directory, label) {
     if (record.metric !== 'http_req_duration' || record.type !== 'Point') continue;
     const { time: timestamp, value, tags } = record.data;
     const status = Number(tags?.status);
-    if (!Number.isFinite(Date.parse(timestamp)) || !Number.isFinite(value) || value < 0 ||
-        !Number.isInteger(status)) throw new Error(label + ': invalid k6 measurement');
-    failures += Number(status < 200 || status >= 300);
-    samples.push({ timestamp: new Date(timestamp).toISOString(), value: Math.round(value) });
+    const validStatus = Number.isInteger(status) && (status === 0 || (status >= 100 && status <= 599));
+    if (!Number.isFinite(Date.parse(timestamp)) || !Number.isFinite(value) || value < 0 || !validStatus) {
+      throw new Error(label + ': invalid k6 measurement');
+    }
+    samples.push({ timestamp: new Date(timestamp).toISOString(), value: Math.round(value), status });
   }
   const dropped = summary.metrics.dropped_iterations?.count ?? 0;
   if (!samples.length || samples.length !== summary.metrics.http_reqs?.count ||
       samples.length !== summary.metrics.iterations?.count) {
     throw new Error(label + ': k6 report does not match the expected requests');
   }
-  return { label, samples, failures, dropped };
+  return { label, samples, dropped };
 }
 
 async function submit(collector, runPath, body, id) {
@@ -132,8 +132,8 @@ async function upload(config, path, service, samples) {
   let duplicateVerified = false;
   for (let offset = 0; offset < samples.length; offset += maxBatchSamples) {
     const id = randomUUID();
-    const points = samples.slice(offset, offset + maxBatchSamples).map(({ timestamp, value }) => ({
-      name: metricName, labels: { service, route: config.route }, timestamp, value,
+    const points = samples.slice(offset, offset + maxBatchSamples).map(({ timestamp, value, status }) => ({
+      name: metricName, labels: { service, route: config.route }, timestamp, value, http_status: status,
     }));
     const body = JSON.stringify({ batch_id: id, samples: points });
     await submit(config.collector, path, body, id);
@@ -145,8 +145,22 @@ async function upload(config, path, service, samples) {
   return duplicateVerified;
 }
 
+function verifyProfile(stats, samples, label) {
+  const failures = samples.reduce((total, { status }) => total + Number(status < 200 || status >= 300), 0);
+  const values = samples.map(({ value }) => value).sort((a, b) => a - b);
+  const p95 = values[Math.ceil(values.length * 0.95) - 1];
+  const range = stats?.p95;
+  if (stats?.count !== samples.length || stats.histogram_count !== samples.length ||
+      stats.status_samples !== samples.length || stats.failed_samples !== failures ||
+      stats.error_rate !== failures / samples.length ||
+      !range || !(range.lower_ms <= p95 && p95 <= range.upper_ms)) {
+    throw new Error(label + ': server histogram or error rate differs from the k6 data');
+  }
+  return p95;
+}
+
 async function publish(config, measured, directory) {
-  const { label, samples, failures, dropped } = measured;
+  const { label, samples, dropped } = measured;
   const runId = randomUUID();
   const service = 'compare-' + runId;
   const path = '/v1/runs/' + runId;
@@ -158,11 +172,15 @@ async function publish(config, measured, directory) {
   let expectedSum = 0;
   let earliest = Infinity;
   let latest = -Infinity;
+  const byMinute = new Map();
   for (const sample of samples) {
     const at = Date.parse(sample.timestamp);
     earliest = Math.min(earliest, at);
     latest = Math.max(latest, at);
     expectedSum += sample.value;
+    const start = minute(at);
+    if (!byMinute.has(start)) byMinute.set(start, []);
+    byMinute.get(start).push(sample);
   }
   const result = {
     expected_samples: samples.length, expected_sum_ms: expectedSum, dropped_iterations: dropped,
@@ -185,7 +203,10 @@ async function publish(config, measured, directory) {
   const query = new URLSearchParams({
     from: time(minute(earliest)), to: time(minute(latest) + minuteMilliseconds),
   });
-  const windows = await collectorJSON(config, path + '/windows?' + query);
+  const [windows, statistics] = await Promise.all([
+    collectorJSON(config, path + '/windows?' + query),
+    collectorJSON(config, path + '/statistics'),
+  ]);
   const count = windows.reduce((total, window) => total + BigInt(window.count), 0n);
   const sum = windows.reduce((total, window) => total + BigInt(window.sum), 0n);
   if (count !== BigInt(samples.length) || sum !== BigInt(expectedSum) ||
@@ -193,11 +214,20 @@ async function publish(config, measured, directory) {
       stored.status !== (dropped === 0 ? 'complete' : 'incomplete')) {
     throw new Error(label + ': collector totals differ from the k6 data');
   }
-  const values = samples.map((sample) => sample.value).sort((a, b) => a - b);
+  if (statistics.run_id !== runId || statistics.windows.length !== byMinute.size) {
+    throw new Error(label + ': server histogram has unexpected windows');
+  }
+  for (const window of statistics.windows) {
+    const start = Date.parse(window.start);
+    verifyProfile(window, byMinute.get(start) ?? [], label + ' ' + window.start);
+    byMinute.delete(start);
+  }
+  const referenceP95Ms = verifyProfile(statistics.summary, samples, label);
   return {
-    runId, service, status: stored.status, count: Number(count), failures, dropped, duplicateVerified, windows,
+    runId, service, status: stored.status, count: Number(count), dropped, duplicateVerified, windows, statistics,
     averageMs: Number(sum) / Number(count),
-    p95Ms: values[Math.ceil(Number(count) * 0.95) - 1],
+    p95Ms: statistics.summary.p95.upper_ms, referenceP95Ms,
+    failures: statistics.summary.failed_samples, errorRate: statistics.summary.error_rate,
   };
 }
 

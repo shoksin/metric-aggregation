@@ -20,7 +20,7 @@ const minuteLayout = "2006-01-02T15:04:00Z"
 
 var timestampPattern = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](\.[0-9]{1,9})?Z$`)
 
-func decodeBatch(body []byte) (string, []domain.Sample, error) {
+func decodeBatch(body []byte, runBatch bool) (string, []domain.Sample, error) {
 	if !utf8.Valid(body) {
 		return "", nil, errors.New("batch must be UTF-8")
 	}
@@ -34,7 +34,7 @@ func decodeBatch(body []byte) (string, []domain.Sample, error) {
 	}
 	samples := make([]domain.Sample, len(points))
 	for i, point := range points {
-		sample, err := decodeSample(point)
+		sample, err := decodeSample(point, runBatch)
 		if err != nil {
 			return "", nil, fmt.Errorf("sample %d: %w", i, err)
 		}
@@ -43,12 +43,16 @@ func decodeBatch(body []byte) (string, []domain.Sample, error) {
 	return id, samples, nil
 }
 
-func decodeSample(point []byte) (domain.Sample, error) {
+func decodeSample(point []byte, runBatch bool) (domain.Sample, error) {
 	var name, timestamp string
-	var labels, value json.RawMessage
-	if err := decodeObject(point, map[string]any{
+	var labels, value, status json.RawMessage
+	var optional map[string]any
+	if runBatch {
+		optional = map[string]any{"http_status": &status}
+	}
+	if err := decodeFields(point, map[string]any{
 		"name": &name, "labels": &labels, "timestamp": &timestamp, "value": &value,
-	}); err != nil {
+	}, optional); err != nil {
 		return domain.Sample{}, err
 	}
 	var service, route string
@@ -70,11 +74,24 @@ func decodeSample(point []byte) (domain.Sample, error) {
 	if err != nil {
 		return domain.Sample{}, err
 	}
-	return domain.Sample{Series: series, Timestamp: eventTime, Value: duration}, nil
+	sample := domain.Sample{Series: series, Timestamp: eventTime, Value: duration}
+	if status != nil {
+		code, err := decodeInteger(status)
+		parsed, valid := domain.ParseHTTPStatus(code)
+		if err != nil || !valid {
+			return domain.Sample{}, errors.New("http_status must be 0 or an integer from 100 to 599")
+		}
+		sample.Status = parsed
+	}
+	return sample, nil
 }
 
-// Every field in a v1 request object is required and has an exact spelling.
 func decodeObject(raw []byte, fields map[string]any) error {
+	return decodeFields(raw, fields, nil)
+}
+
+// Field names are exact. The decoder consumes each member at most once.
+func decodeFields(raw []byte, fields, optional map[string]any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
 		return errors.New("expected JSON object")
@@ -87,12 +104,16 @@ func decodeObject(raw []byte, fields map[string]any) error {
 		name := key.(string) // the decoder is reading an object member name
 		target, ok := fields[name]
 		if !ok {
+			target, ok = optional[name]
+		}
+		if !ok {
 			return fmt.Errorf("unknown or repeated field %q", name)
 		}
 		if err := dec.Decode(target); err != nil {
 			return err
 		}
 		delete(fields, name)
+		delete(optional, name)
 	}
 	if _, err := dec.Token(); err != nil {
 		return err

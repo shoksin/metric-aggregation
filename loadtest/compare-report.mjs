@@ -3,13 +3,17 @@ const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
 export function renderComparison(report) {
   const { baseline, candidate, route, rate, duration } = report;
   const max = Math.max(baseline.p95Ms, candidate.p95Ms, 1);
-  const delta = candidate.p95Ms - baseline.p95Ms;
   const complete = baseline.dropped === 0 && candidate.dropped === 0;
-  const percent = (run) => number.format(100 * run.failures / run.count) + '%';
+  const percent = (run) => number.format(100 * run.errorRate) + '%';
   const milliseconds = (value) => number.format(value) + ' мс';
+  const range = (lower, upper, format) => lower === upper ? format(lower) : format(lower) + ' … ' + format(upper);
+  const p95 = (run) => run.statistics.summary.p95;
+  const signed = (value) => (value > 0 ? '+' : '') + milliseconds(value);
+  const delta = range(p95(candidate).lower_ms - p95(baseline).upper_ms,
+    p95(candidate).upper_ms - p95(baseline).lower_ms, signed);
   const bar = (name, run, style) => `<div class="bar-row"><span>${name}</span>
     <div class="track"><div class="bar ${style}" style="width:${100 * run.p95Ms / max}%"></div></div>
-    <strong>${milliseconds(run.p95Ms)}</strong></div>`;
+    <strong>${range(p95(run).lower_ms, p95(run).upper_ms, milliseconds)}</strong></div>`;
 
   // The route comes from the constrained v1 series key and the rest are computed numbers.
   return `<!doctype html>
@@ -28,7 +32,7 @@ export function renderComparison(report) {
   code { font-size: 1em; }
   .muted { color: #465c74; }
   .card { padding: clamp(1rem, 3vw, 1.6rem); background: #fff; border: 1px solid #d4dee8; border-radius: .8rem; margin-bottom: 1rem; }
-  .bar-row { display: grid; grid-template-columns: 4rem 1fr 5rem; gap: .7rem; align-items: center; margin: .8rem 0; font-size: .9rem; }
+  .bar-row { display: grid; grid-template-columns: 4rem 1fr 7.5rem; gap: .7rem; align-items: center; margin: .8rem 0; font-size: .9rem; }
   .bar-row strong { text-align: right; }
   .track { background: #e8eef4; border-radius: .3rem; overflow: hidden; }
   .bar { background: #19679c; height: .8rem; }
@@ -43,7 +47,7 @@ export function renderComparison(report) {
 <p><code>GET ${route}</code> · ${number.format(rate)} запросов/с · ${number.format(duration)} с на версию</p></header>
 <section class="card" aria-labelledby="latency"><h2 id="latency">Задержка p95</h2>
 ${bar('Базовая', baseline, '')}${bar('Новая', candidate, 'candidate')}
-<p class="muted">${complete ? 'Разница новой версии: ' + (delta > 0 ? '+' : '') + milliseconds(delta) :
+<p class="muted">${complete ? 'Разница новой версии: ' + delta :
     'Генератор пропустил часть итераций. Тест стоит повторить с достаточным числом виртуальных пользователей.'}</p>
 </section>
 <section class="card" aria-labelledby="stats"><h2 id="stats">Итоги прогонов</h2>
@@ -51,10 +55,10 @@ ${bar('Базовая', baseline, '')}${bar('Новая', candidate, 'candidate'
 <tbody>
 <tr><th scope="row">Замеры в PostgreSQL</th><td>${number.format(baseline.count)}</td><td>${number.format(candidate.count)}</td></tr>
 <tr><th scope="row">Средняя задержка</th><td>${milliseconds(baseline.averageMs)}</td><td>${milliseconds(candidate.averageMs)}</td></tr>
-<tr><th scope="row">Ответы вне 2xx</th><td>${percent(baseline)}</td><td>${percent(candidate)}</td></tr>
+<tr><th scope="row">Неуспешные запросы</th><td>${percent(baseline)}</td><td>${percent(candidate)}</td></tr>
 <tr${complete ? '' : ' class="warning"'}><th scope="row">Пропущенные итерации k6</th><td>${number.format(baseline.dropped)}</td><td>${number.format(candidate.dropped)}</td></tr>
 </tbody></table>
-<p class="muted">Количество и сумма длительностей каждого прогона сверены с k6. p95 рассчитан по исходным измерениям с округлением до миллисекунд.</p>
+<p class="muted">Сервис рассчитывает диапазон p95 по гистограмме. Количество, сумма, диапазон p95 и доля ошибок проверены по исходным данным k6.</p>
 ${baseline.duplicateVerified && candidate.duplicateVerified ? '<p>Повтор пакета проверен в обоих прогонах.</p>' : ''}
 </section></main></body></html>`;
 }

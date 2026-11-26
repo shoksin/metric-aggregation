@@ -17,6 +17,7 @@ import (
 
 	"github.com/shoksin/metric-aggregation/internal/adapters/postgres"
 	"github.com/shoksin/metric-aggregation/internal/app"
+	"github.com/shoksin/metric-aggregation/internal/domain"
 	"github.com/shoksin/metric-aggregation/internal/testpostgres"
 	"github.com/shoksin/metric-aggregation/migrations"
 )
@@ -93,12 +94,16 @@ func TestRunRegistryRoundTrip(t *testing.T) {
 	requireJSON(t, call("GET", "/v1/runs", nil, 200), []app.Run{})
 	call("GET", path, nil, 404)
 	call("GET", windowsPath, nil, 404)
+	call("GET", path+"/statistics", nil, 404)
 	call("POST", path+"/batches", payload(batchID, runID, "/checkout", start, 20), 404)
 	registration := requireState(call("PUT", path, spec, 200), app.RunRunning, 0, 0)
 	if registration.ID != runID || registration.Spec.Route != "/checkout" || registration.Result != nil {
 		t.Fatalf("unexpected registration: %+v", registration)
 	}
 	requireJSON(t, call("PUT", path, spec, 200), registration)
+	requireJSON(t, call("GET", path+"/statistics", nil, 200), app.RunProfile{
+		RunID: runID, Windows: []app.WindowProfile{},
+	})
 	different := bytes.Replace(spec, []byte("stable"), []byte("candidate"), 1)
 	call("PUT", path, different, 409)
 	call("PUT", "/v1/runs/"+missingID, bytes.Replace(spec, []byte(`"warmup_seconds":0`), []byte(`"warmup_seconds":null`), 1), 400)
@@ -130,6 +135,12 @@ func TestRunRegistryRoundTrip(t *testing.T) {
 		{start.Format(minuteLayout), "1", "20", 20, 20, "20.000"},
 		{start.Add(time.Minute).Format(minuteLayout), "1", "40", 40, 40, "40.000"},
 	})
+	var withoutStatuses app.RunProfile
+	if err := json.Unmarshal(call("GET", path+"/statistics", nil, 200), &withoutStatuses); err != nil ||
+		withoutStatuses.Summary.Count != 2 || withoutStatuses.Summary.HistogramCount != 2 ||
+		withoutStatuses.Summary.ErrorRate != nil || withoutStatuses.Summary.P95 == nil {
+		t.Fatalf("old requests with missing statuses: %+v, %v", withoutStatuses, err)
+	}
 
 	droppedPath := "/v1/runs/" + missingID
 	call("PUT", droppedPath, spec, 200)
@@ -185,6 +196,72 @@ func TestRunRegistryRoundTrip(t *testing.T) {
 		}
 	})
 
+	t.Run("histograms merge and retries do not change results", func(t *testing.T) {
+		const id = "d06c16a4-a6bc-4936-8544-d360b1df5a6a"
+		path := "/v1/runs/" + id
+		call("PUT", path, spec, 200)
+		sample := func(at time.Time, value, status int) json.RawMessage {
+			return json.RawMessage(fmt.Appendf(nil, `{"name":"request_duration_ms","labels":{"service":%q,"route":"/checkout"},"timestamp":%q,"value":%d,"http_status":%d}`,
+				app.RunServiceLabel(id), at.Format(time.RFC3339Nano), value, status))
+		}
+		batch := func(id string, samples []json.RawMessage) []byte {
+			t.Helper()
+			body, err := json.Marshal(map[string]any{"batch_id": id, "samples": samples})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return body
+		}
+		short := sample(start, 18, 200)
+		long := sample(start, 94, 503)
+		timeout := sample(start.Add(time.Minute), 97, 0)
+		const firstID = "e06c16a4-a6bc-4936-8544-d360b1df5a6a"
+		first := batch(firstID, bytesToSamples(short, 10))
+		call("POST", "/v1/batches", first, 400)
+		call("POST", path+"/batches", batch(firstID, []json.RawMessage{sample(start, 18, 99)}), 400)
+		requireJSON(t, call("POST", path+"/batches", first, 200), batchResponse{firstID, app.BatchApplied})
+		second := append(bytesToSamples(short, 9), long, timeout)
+		call("POST", path+"/batches", batch("f06c16a4-a6bc-4936-8544-d360b1df5a6a", second), 200)
+		call("PUT", path+"/result", result(21, 19*18+94+97, 0), 200)
+		before := call("GET", path+"/statistics", nil, 200)
+		requireJSON(t, call("POST", path+"/batches", first, 200), batchResponse{firstID, app.BatchDuplicate})
+		if after := call("GET", path+"/statistics", nil, 200); !bytes.Equal(before, after) {
+			t.Fatalf("retry changed statistics: %s -> %s", before, after)
+		}
+		totalRate, firstRate, secondRate := 2.0/21, 1.0/20, 1.0
+		requireJSON(t, before, app.RunProfile{
+			RunID: id,
+			Summary: app.ProfileStats{
+				Count: 21, HistogramCount: 21, StatusSamples: 21, FailedSamples: 2,
+				P95: &domain.LatencyRange{LowerMS: 91, UpperMS: 97}, ErrorRate: &totalRate,
+			},
+			Windows: []app.WindowProfile{
+				{Start: start, ProfileStats: app.ProfileStats{
+					Count: 20, HistogramCount: 20, StatusSamples: 20, FailedSamples: 1,
+					P95: &domain.LatencyRange{LowerMS: 18, UpperMS: 18}, ErrorRate: &firstRate,
+				}},
+				{Start: start.Add(time.Minute), ProfileStats: app.ProfileStats{
+					Count: 1, HistogramCount: 1, StatusSamples: 1, FailedSamples: 1,
+					P95: &domain.LatencyRange{LowerMS: 97, UpperMS: 97}, ErrorRate: &secondRate,
+				}},
+			},
+		})
+
+		// A window from the earlier schema has no buckets or known HTTP statuses.
+		if _, err := pool.Exec(ctx, "DELETE FROM run_latency_buckets WHERE run_id = $1 AND window_start = $2", id, start); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, "UPDATE run_windows SET status_samples = 0, failed_samples = 0 WHERE run_id = $1 AND window_start = $2", id, start); err != nil {
+			t.Fatal(err)
+		}
+		var partial app.RunProfile
+		if err := json.Unmarshal(call("GET", path+"/statistics", nil, 200), &partial); err != nil ||
+			partial.Summary.Count != 21 || partial.Summary.HistogramCount != 1 ||
+			partial.Summary.StatusSamples != 1 || partial.Summary.P95 != nil || partial.Summary.ErrorRate != nil {
+			t.Fatalf("mixed historical coverage: %+v, %v", partial, err)
+		}
+	})
+
 	t.Run("expiry removes history and windows together", func(t *testing.T) {
 		cutoff := time.Now().UTC().Truncate(time.Microsecond).Add(-7 * 24 * time.Hour)
 		if _, err := pool.Exec(ctx, "UPDATE test_runs SET finished_at = $1 WHERE run_id = $2", cutoff, runID); err != nil {
@@ -202,4 +279,12 @@ func TestRunRegistryRoundTrip(t *testing.T) {
 			t.Fatalf("remaining windows %d, err %v", windows, err)
 		}
 	})
+}
+
+func bytesToSamples(sample json.RawMessage, count int) []json.RawMessage {
+	samples := make([]json.RawMessage, count)
+	for i := range samples {
+		samples[i] = sample
+	}
+	return samples
 }

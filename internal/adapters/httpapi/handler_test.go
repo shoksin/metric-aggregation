@@ -35,14 +35,14 @@ func TestDecodeBatch(t *testing.T) {
 		{"impossible date", strings.Replace(validBatch, "11-26", "11-31", 1)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, _, err := decodeBatch([]byte(tt.input)); err == nil {
+			if _, _, err := decodeBatch([]byte(tt.input), false); err == nil {
 				t.Fatal("accepted invalid batch")
 			}
 		})
 	}
 	for _, literal := range []string{"20", "20.0", "2e1", "200.000e-1", "0.0020e4"} {
 		input := strings.Replace(validBatch, `"value":20`, `"value":`+literal, 1)
-		if _, points, err := decodeBatch([]byte(input)); err != nil || len(points) != 1 || points[0].Value != 20 {
+		if _, points, err := decodeBatch([]byte(input), false); err != nil || len(points) != 1 || points[0].Value != 20 {
 			t.Fatalf("decode %s: got %v, %v", literal, points, err)
 		}
 	}

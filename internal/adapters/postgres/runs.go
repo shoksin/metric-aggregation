@@ -113,6 +113,9 @@ func applyRunWindows(ctx context.Context, tx pgx.Tx, batch app.Batch) error {
 	sums := make([]int64, 0, len(batch.Windows))
 	mins := make([]int32, 0, len(batch.Windows))
 	maxes := make([]int32, 0, len(batch.Windows))
+	statusCounts := make([]int32, 0, len(batch.Windows))
+	failureCounts := make([]int32, 0, len(batch.Windows))
+	var buckets bucketInsert
 	var count, sum int64
 	for key, stats := range batch.Windows {
 		if key.Series.Service() != service || key.Series.Route() != run.Spec.Route {
@@ -123,6 +126,14 @@ func applyRunWindows(ctx context.Context, tx pgx.Tx, batch app.Batch) error {
 		sums = append(sums, stats.Sum.Int64())
 		mins = append(mins, int32(stats.Min))
 		maxes = append(maxes, int32(stats.Max))
+		metrics := batch.RunMetrics[key]
+		statusCounts = append(statusCounts, int32(metrics.StatusSamples))
+		failureCounts = append(failureCounts, int32(metrics.FailedSamples))
+		for upper, count := range metrics.Latency.Buckets {
+			buckets.starts = append(buckets.starts, key.Start)
+			buckets.bounds = append(buckets.bounds, int32(upper))
+			buckets.counts = append(buckets.counts, int32(count))
+		}
 		count += stats.Count.Int64()
 		sum += stats.Sum.Int64()
 	}
@@ -130,19 +141,25 @@ func applyRunWindows(ctx context.Context, tx pgx.Tx, batch app.Batch) error {
 		return app.ErrRunConflict
 	}
 	_, err = tx.Exec(ctx, `
-		INSERT INTO run_windows (run_id, route, window_start, sample_count, sum_ms, min_ms, max_ms)
-		SELECT $1, $2, start, samples, sum_ms, min_ms, max_ms
-		FROM unnest($3::timestamptz[], $4::integer[], $5::bigint[], $6::integer[], $7::integer[])
-		    AS input(start, samples, sum_ms, min_ms, max_ms)
+		INSERT INTO run_windows (run_id, route, window_start, sample_count, sum_ms, min_ms, max_ms, status_samples, failed_samples)
+		SELECT $1, $2, start, samples, sum_ms, min_ms, max_ms, statuses, failures
+		FROM unnest($3::timestamptz[], $4::integer[], $5::bigint[], $6::integer[], $7::integer[],
+		            $8::integer[], $9::integer[])
+		    AS input(start, samples, sum_ms, min_ms, max_ms, statuses, failures)
 		ORDER BY start
 		ON CONFLICT (run_id, route, window_start) DO UPDATE SET
 		    sample_count = run_windows.sample_count + EXCLUDED.sample_count,
 		    sum_ms = run_windows.sum_ms + EXCLUDED.sum_ms,
 		    min_ms = LEAST(run_windows.min_ms, EXCLUDED.min_ms),
-		    max_ms = GREATEST(run_windows.max_ms, EXCLUDED.max_ms)`,
-		batch.RunID, run.Spec.Route, starts, counts, sums, mins, maxes)
+		    max_ms = GREATEST(run_windows.max_ms, EXCLUDED.max_ms),
+		    status_samples = run_windows.status_samples + EXCLUDED.status_samples,
+		    failed_samples = run_windows.failed_samples + EXCLUDED.failed_samples`,
+		batch.RunID, run.Spec.Route, starts, counts, sums, mins, maxes, statusCounts, failureCounts)
 	if err != nil {
 		return fmt.Errorf("upsert run windows: %w", err)
+	}
+	if err := buckets.upsert(ctx, tx, batch.RunID, run.Spec.Route); err != nil {
+		return err
 	}
 	_, err = tx.Exec(ctx, `
 		UPDATE test_runs SET accepted_samples = accepted_samples + $2, accepted_sum_ms = accepted_sum_ms + $3

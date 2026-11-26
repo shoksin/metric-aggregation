@@ -32,6 +32,7 @@ type Batch struct {
 	RunID          string
 	BodyHash       [sha256.Size]byte
 	Windows        map[domain.WindowKey]*domain.WindowStats
+	RunMetrics     map[domain.WindowKey]*domain.WindowMetrics
 	EventTimeValid bool
 }
 
@@ -82,10 +83,14 @@ func (s *Service) Ingest(ctx context.Context, request IngestRequest) (BatchResul
 			break
 		}
 	}
-	return s.batches.ApplyBatch(ctx, Batch{
+	batch := Batch{
 		ID: request.ID, RunID: request.RunID, BodyHash: hashBatch(request.RunID, request.Body),
 		Windows: windows, EventTimeValid: eventTimeValid,
-	})
+	}
+	if request.RunID != "" && eventTimeValid {
+		batch.RunMetrics = domain.ProfileBatch(request.Samples)
+	}
+	return s.batches.ApplyBatch(ctx, batch)
 }
 
 func hashBatch(runID string, body []byte) [sha256.Size]byte {
